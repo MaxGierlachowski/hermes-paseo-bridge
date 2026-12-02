@@ -31,10 +31,23 @@ hermes plugins list --plain --no-bundled | grep -q "enabled.*hermes-paseo-bridge
 hermes plugins doctor "$HERMES_HOME/plugins/hermes-paseo-bridge" --ci | grep -q "registrations: 0 tool(s), 2 hook(s)" \
   && pass "plugins doctor: loads, 2 hooks" || bad "plugins doctor"
 
+echo "== install scan of the repository (what hermes plugins install MaxGierlachowski/hermes-paseo-bridge checks)"
+"$PY" - <<PYEOF && pass "install scan: safe" || bad "install scan is not safe (hermes plugins install would refuse it)"
+import sys
+from pathlib import Path
+from hermes_cli.plugins_install_scan import scan_plugin
+r = scan_plugin(Path("$S5/repo"), source="MaxGierlachowski/hermes-paseo-bridge")
+for f in r.findings:
+    if f.severity in ("critical", "high"):
+        print("  ", f.severity, f.category, f.file, f.match[:80])
+sys.exit(0 if r.verdict == "safe" else 1)
+PYEOF
+
 echo "== configure (mock model, fake paseo MCP, bridge settings + secrets in .env)"
 TOKEN=$(python3 -c "import secrets;print(secrets.token_urlsafe(24))")
+BRIDGE_SECRET=$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')
 {
-  echo "HERMES_PASEO_BRIDGE_SECRET=$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
+  echo "HERMES_PASEO_BRIDGE_SECRET=$BRIDGE_SECRET"
   echo "HERMES_PASEO_BRIDGE_PASEO_MCP_URL=http://127.0.0.1:6768/mcp"
   echo "HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN=$TOKEN"
   echo "OPENAI_API_KEY=sk-mock"
@@ -128,7 +141,7 @@ echo "== (g) signatures, duplicates, turn_started"
 import json, sys, urllib.request
 sys.path.insert(0, "$HERMES_HOME/plugins/hermes-paseo-bridge")
 from paseo_bridge import signature
-secret = [l.split("=", 1)[1].strip() for l in open("$HERMES_HOME/.env") if l.startswith("HERMES_PASEO_BRIDGE_SECRET=")][0]
+secret = "$BRIDGE_SECRET"
 def post(body, did, key, sign=True):
     h = {"Content-Type": "application/json", **(signature.signing_headers("standard-webhooks", key, did, body) if sign else {})}
     r = urllib.request.Request("http://127.0.0.1:8645/paseo/events", data=body, headers=h, method="POST")

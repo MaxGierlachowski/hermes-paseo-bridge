@@ -25,5 +25,7 @@ docker exec -u agentbox "$name" mkdir -p /home/agentbox/s5
 for f in "$root"/dist/hermes-paseo-bridge-*.tar.gz* "$root"/e2e/*.py "$root"/e2e/s5-inside.sh "$root"/tests/fake_paseo_mcp.py; do
   docker cp "$f" "$name:/home/agentbox/s5/"
 done
+docker exec "$name" mkdir -p /home/agentbox/s5/repo
+git -C "$root" archive --format=tar HEAD | docker exec -i "$name" tar -x -C /home/agentbox/s5/repo
 docker exec "$name" chown -R agentbox:agentbox /home/agentbox/s5
 docker exec -u agentbox -e HERMES_TAG="$tag" "$name" bash /home/agentbox/s5/s5-inside.sh
