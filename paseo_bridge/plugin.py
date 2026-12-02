@@ -92,6 +92,13 @@ class Bridge:
             return True
         return any(bool(getattr(m, f, False)) for f in flags)
 
+    def hosts_sessions(self) -> bool:
+        """Does this process host sessions (a live gateway or TUI host)? Unlike host_ready, an unknown
+        Hermes counts as no: a CLI process must not take over the wake-state file."""
+        m = self._manager()
+        flags = ("has_gateway_message_injector", "has_tui_message_injector")
+        return m is not None and any(bool(getattr(m, f, False)) for f in flags)
+
     def _gateway_runner(self) -> Any:
         host = getattr(self._manager(), "_gateway_message_injector", None)
         return host[0] if host else None
@@ -431,8 +438,9 @@ def register(ctx: Any) -> None:
         return
     data = _data_dir()
     wake_path = (data / settings.wake_state_file) if settings.wake_state_file else None
-    bridge = Bridge(ctx, settings, Store(data / "bridge.db"),
-                    WakeState(wake_path, profile=getattr(ctx, "profile_name", "") or ""))
+    wake = WakeState(wake_path, profile=getattr(ctx, "profile_name", "") or "")
+    bridge = Bridge(ctx, settings, Store(data / "bridge.db"), wake)
+    wake.active = bridge.hosts_sessions
     ctx.register_hook("pre_tool_call", bridge.on_pre_tool_call)
     ctx.register_hook("post_compaction", bridge.on_post_compaction)
     ctx.register_command("paseo-bridge", bridge.status_text, description="Status of the Paseo event bridge")

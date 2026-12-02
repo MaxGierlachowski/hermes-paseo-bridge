@@ -304,6 +304,26 @@ class WakeStateTest(Base):
         self.wake.clear()
         self.assertEqual(self.read()["sessions"], [])
 
+    def test_only_a_session_host_writes_and_clears(self):
+        with open(self.path, "w") as fh:
+            fh.write('{"owner": "gateway"}')
+        ws = WakeState(self.path, clock=Clock(), active=lambda: False)
+        ws.set_pending("session:k", session_key="k", session_id="s", pending=1, since=1.0, agents=[])
+        self.assertFalse(ws.write(force=True))
+        ws.clear()
+        with open(self.path) as fh:
+            self.assertEqual(json.load(fh), {"owner": "gateway"})
+
+    def test_hosts_sessions(self):
+        mgr = types.SimpleNamespace(has_gateway_message_injector=False, has_tui_message_injector=False)
+        b = plugin.Bridge(types.SimpleNamespace(profile_name="default", _manager=mgr), helpers.settings(), Store(":memory:"))
+        self.addCleanup(b.store.close)
+        self.assertFalse(b.hosts_sessions())
+        mgr.has_tui_message_injector = True
+        self.assertTrue(b.hosts_sessions())
+        self.assertFalse(plugin.Bridge(types.SimpleNamespace(profile_name="d", _manager=None), helpers.settings(),
+                                       Store(":memory:")).hosts_sessions())
+
     def test_off_without_a_path(self):
         d = self.make(path=None, coalesce_seconds=0)
         d.submit("d1", delivery(event(1, labels=only({"origin_ref": LOCAL_ID}))))

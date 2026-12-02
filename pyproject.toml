@@ -1,6 +1,6 @@
 [project]
 name = "hermes-paseo-bridge"
-version = "0.2.1"
+version = "0.2.2"
 description = "Hermes plugin: Paseo agent events continue the Hermes session that started the agent"
 readme = "README.md"
 license = "MIT"
