@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 SIGNATURE_SCHEMES = ("standard-webhooks", "paseo")
+DESCENDANT_MODES = ("parent_idle", "always")
 FALLBACK_MODES = ("log", "home", "forward", "session")
 LISTENER_MODES = ("auto", "always", "never")
 ENV_PREFIX = "HERMES_PASEO_BRIDGE_"
@@ -24,6 +25,7 @@ ENV_OVERRIDES = (
     "paseo_mcp_url", "paseo_mcp_token_env", "poll_timeout_seconds",
     "tools", "steer_tools", "filter_labels", "event_types", "turn_outcomes",
     "coalesce_seconds", "max_turns_per_minute", "preview_chars", "retention_hours",
+    "session_id_labels", "parent_label", "descendants", "restore_sessions", "wake_state_file",
 )
 FALLBACK_ENV_OVERRIDES = ("mode", "platform", "url", "secret_env", "signature", "session_key")
 
@@ -79,6 +81,17 @@ class Settings:
     paseo_mcp_url: str = ""
     paseo_mcp_token_env: str = "HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN"
     poll_timeout_seconds: int = 25
+    # Which session an agent without a session key label reports to: the first of these labels that
+    # names a Hermes session id the gateway knows (paseo-mcp's documented origin_ref, or the bridge's own)
+    session_id_labels: tuple[str, ...] = ("hermes_session_id", "origin_ref")
+    # Agents started by another agent (paseo-mcp sets parent_agent): parent_idle wakes the session only
+    # while the parent no longer runs or when the descendant is blocked; always wakes it for every one
+    parent_label: str = "parent_agent"
+    descendants: str = "parent_idle"
+    # Bring a gateway-local session the gateway let go (no viewer for a while) back before injecting
+    restore_sessions: bool = True
+    # Which sessions wait for a wake, for boards (relative to the plugin's data dir; empty: off)
+    wake_state_file: str = "wake-state.json"
     # Which events become a turn
     filter_labels: dict[str, str] = field(default_factory=lambda: {"origin": "hermes"})
     event_types: tuple[str, ...] = ("agent.turn_ended", "agent.permission_requested", "agent.closed")
@@ -124,6 +137,14 @@ def _number(value: Any, name: str, *, minimum: float, integer: bool = False) -> 
     if value < minimum:
         raise SettingsError(f"{name} must be at least {minimum}")
     return int(value) if integer else float(value)
+
+
+def _bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    raise SettingsError(f"{name} must be true or false")
 
 
 def _choice(value: Any, name: str, choices: tuple[str, ...]) -> str:
@@ -219,6 +240,7 @@ def load_settings(get: Callable[[str, Any], Any]) -> Settings:
     if not is_loopback(host):
         raise SettingsError("listen_host must be a loopback address (127.0.0.1, ::1 or localhost)")
     steer = get("steer_tools", list(d.steer_tools))
+    sid_labels = get("session_id_labels", list(d.session_id_labels))
     mcp_url = str(get("paseo_mcp_url", d.paseo_mcp_url) or "")
     if mcp_url and not mcp_url.startswith(("http://", "https://")):
         raise SettingsError("paseo_mcp_url must be an http(s) URL")
@@ -239,6 +261,11 @@ def load_settings(get: Callable[[str, Any], Any]) -> Settings:
         paseo_mcp_token_env=str(get("paseo_mcp_token_env", d.paseo_mcp_token_env) or ""),
         poll_timeout_seconds=_number(get("poll_timeout_seconds", d.poll_timeout_seconds), "poll_timeout_seconds",
                                      minimum=0, integer=True),
+        session_id_labels=_str_tuple(sid_labels, "session_id_labels") if sid_labels else (),
+        parent_label=str(get("parent_label", d.parent_label) or ""),
+        descendants=_choice(get("descendants", d.descendants), "descendants", DESCENDANT_MODES),
+        restore_sessions=_bool(get("restore_sessions", d.restore_sessions), "restore_sessions"),
+        wake_state_file=str(get("wake_state_file", d.wake_state_file) or ""),
         filter_labels=_str_dict(get("filter_labels", d.filter_labels), "filter_labels"),
         event_types=_str_tuple(get("event_types", list(d.event_types)), "event_types"),
         turn_outcomes=_str_tuple(get("turn_outcomes", list(d.turn_outcomes)), "turn_outcomes"),

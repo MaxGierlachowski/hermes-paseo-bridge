@@ -2,6 +2,8 @@
 and the injector that turns them into a turn of the session that started the agent."""
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import logging
 import os
 import threading
@@ -16,11 +18,15 @@ from .poller import McpHttpClient, Poller
 from .receiver import Receiver
 from .store import Store
 from .version import VERSION
+from .wake_state import WakeState
 
 log = logging.getLogger("hermes_paseo_bridge")
 
 PLUGIN_NAME = "hermes-paseo-bridge"
 BIND_RETRY_SECONDS = 15.0
+LOOP_CALL_TIMEOUT = 10.0
+PARENT_CACHE_SECONDS = 5.0
+LOCAL_ROUTE = ":local:dm:"
 
 
 def _session_env(name: str) -> str:
@@ -50,13 +56,20 @@ def current_session(profile: str, session_id: str = "") -> SessionRef:
 
 
 class Bridge:
-    def __init__(self, ctx: Any, settings: Settings, store: Store):
+    def __init__(self, ctx: Any, settings: Settings, store: Store, wake_state: WakeState | None = None):
         self.ctx = ctx
         self.settings = settings
         self.store = store
         self.profile = getattr(ctx, "profile_name", "") or ""
+        self.wake_state = wake_state or WakeState(None, profile=self.profile)
         self.dispatcher = Dispatcher(settings, store, self.inject, own_profile=self.profile,
-                                     inject_home=self.inject_home)
+                                     inject_home=self.inject_home, resolve_session=self.resolve_session,
+                                     agent_info=self.agent_info, wake_state=self.wake_state,
+                                     session_id_for=self.session_id_for)
+        self._lookup_client: McpHttpClient | None = None
+        self._lookup_lock = threading.Lock()
+        self._agent_cache: dict[str, tuple[float, dict | None]] = {}
+        self.restored = 0
         self.receiver = Receiver(settings, self.dispatcher, self.secret, self.status_counts)
         self.poller: Poller | None = None
         self._stop = threading.Event()
@@ -129,11 +142,141 @@ class Bridge:
         except Exception:
             return None
 
+    # ------------------------------------------------------------------ gateway-local sessions
+
+    def _authority(self, runner: Any) -> Any:
+        """The gateway's session authority for this plugin's profile home (Hermes internals, guarded)."""
+        from gateway.session_authorities import active_authority, authority_for_home
+        home = getattr(self._manager(), "home_path", None)
+        return authority_for_home(runner, home) if home is not None else active_authority(runner)
+
+    def _on_gateway_loop(self, fn: Any) -> Any:
+        """Run ``fn(runner)`` on the gateway's event loop and wait for it (None without a gateway)."""
+        runner = self._gateway_runner()
+        loop = getattr(runner, "_gateway_loop", None)
+        if runner is None or loop is None or loop.is_closed():
+            return None
+        try:
+            if asyncio.get_running_loop() is loop:
+                return fn(runner)
+        except RuntimeError:
+            pass
+        done: concurrent.futures.Future = concurrent.futures.Future()
+
+        def call() -> None:
+            try:
+                done.set_result(fn(runner))
+            except BaseException as exc:  # handed back to the caller's thread
+                done.set_exception(exc)
+
+        loop.call_soon_threadsafe(call)
+        return done.result(timeout=LOOP_CALL_TIMEOUT)
+
+    def resolve_session(self, session_id: str) -> "tuple[bool | None, str]":
+        """The gateway route key of a Hermes session id (an agent labelled only with origin_ref or
+        hermes_session_id). Gateway-local ids (``local-…``) are found in the session authority even
+        when the gateway let the conversation go; other ids in the gateway's session store."""
+        if not self.host_ready():
+            return None, "no live Hermes gateway"
+        if self._gateway_runner() is None:
+            return False, "no gateway to look up session ids (TUI host only)"
+
+        def lookup(runner: Any) -> str:
+            authority = self._authority(runner)
+            if authority is not None:
+                live = authority.sessions.get(session_id)
+                if live is not None and getattr(live, "route", None):
+                    return str(live.route)
+                retired = getattr(authority, "retired_routes", {}).get(session_id)
+                if retired:
+                    return str(retired)
+            entry = runner.session_store.lookup_by_session_id(session_id)
+            if entry is not None and entry.session_key:
+                return str(entry.session_key)
+            if authority is not None and session_id.startswith("local-"):
+                from gateway.session_local_recovery import owned_receipt
+                return str(owned_receipt(authority, session_id)[2])
+            return ""
+
+        try:
+            key = self._on_gateway_loop(lookup)
+        except Exception as exc:
+            log.debug("paseo-bridge: looking up session %s failed", session_id, exc_info=True)
+            return False, f"not a session of this Hermes profile ({type(exc).__name__})"
+        if key is None:
+            return None, "no live Hermes gateway"
+        if not key:
+            return False, "not a session of this Hermes profile"
+        return True, key
+
+    def session_id_for(self, key: str) -> str:
+        if LOCAL_ROUTE in key:
+            return key.rpartition(LOCAL_ROUTE)[2]
+        runner = self._gateway_runner()
+        try:
+            return str(runner.session_store.peek_session_id(key) or "") if runner is not None else ""
+        except Exception:
+            return ""
+
+    def _restore_local(self, key: str) -> None:
+        """A gateway-local conversation nobody viewed for a while is retired (or, after a gateway
+        restart, not loaded); Hermes refuses injections into it. Bring it back the way Hermes does for
+        a read or a wake, so the queued turn pins it. Hermes internals: any failure leaves it to
+        inject_message (which then refuses, and the events go to the fallback)."""
+        if not self.settings.restore_sessions or LOCAL_ROUTE not in key or self._gateway_runner() is None:
+            return
+        session_id = key.rpartition(LOCAL_ROUTE)[2]
+
+        def restore(runner: Any) -> bool:
+            authority = self._authority(runner)
+            if authority is None or session_id in authority.sessions:
+                return False
+            from gateway.session_retirement import restore_retired, touch_restored
+            restore_retired(authority, session_id)
+            if session_id not in authority.sessions:
+                from gateway.session_local_recovery import restore_local_session
+                restore_local_session(authority, session_id)
+                touch_restored(authority, session_id)
+            return session_id in authority.sessions
+
+        try:
+            if self._on_gateway_loop(restore):
+                self.restored += 1
+                log.info("paseo-bridge: brought session %s back to take the agent update", key)
+        except Exception as exc:
+            log.info("paseo-bridge: could not bring session %s back (%s)", key, exc)
+
+    # ------------------------------------------------------------------ parent agents
+
+    def agent_info(self, agent_id: str) -> dict | None:
+        """Status and labels of another agent (a parent), asked from paseo-mcp's HTTP endpoint (the
+        long-poll one), cached a few seconds. None when there is no endpoint or it cannot tell; a
+        deleted agent counts as closed."""
+        if not self.settings.paseo_mcp_url or not self.poll_token():
+            return None
+        now = time.time()
+        hit = self._agent_cache.get(agent_id)
+        if hit and now - hit[0] < PARENT_CACHE_SECONDS:
+            return hit[1]
+        with self._lookup_lock:
+            if self._lookup_client is None:
+                self._lookup_client = McpHttpClient(self.settings.paseo_mcp_url, self.poll_token())
+            try:
+                agent = self._lookup_client.call_tool("paseo_get_agent", {"agent_id": agent_id}, timeout=10)
+                info = ({"status": str(agent.get("status") or "") or None, "labels": dict(agent.get("labels") or {})}
+                        if isinstance(agent, dict) else None)
+            except Exception as exc:
+                self._lookup_client.session_id = None
+                info = {"status": "closed", "labels": {}} if "not found" in str(exc).lower() else None
+        self._agent_cache[agent_id] = (now, info)
+        return info
+
     def inject(self, key: str, text: str) -> "tuple[bool | None, str]":
         if not self.host_ready():
             return None, "no live Hermes gateway or TUI host"
         if self._session_known(key) is False:
             return False, "no such session in the gateway's session store"
+        self._restore_local(key)
         ok = self.ctx.inject_message(text, role="user", session_key=key)
         if ok:
             return True, ""
@@ -237,6 +380,7 @@ class Bridge:
             self.poller.stop()
         self.receiver.stop()
         self.dispatcher.stop()
+        self.wake_state.clear()
         self.store.close()
 
     # ------------------------------------------------------------------ status
@@ -254,7 +398,7 @@ class Bridge:
             f"Listener: {self.listener_state}",
             f"Long-poll: {poll}",
             f"Injection host: {'ready' if self.host_ready() else 'none'}",
-            f"Agents labelled since start: {self.labelled}; steered: {self.steered}",
+            f"Agents labelled since start: {self.labelled}; steered: {self.steered}; sessions brought back: {self.restored}",
             f"Deliveries kept: {c['deliveries']}; events: "
             + (", ".join(f"{k} {v}" for k, v in sorted(c["events"].items())) or "none"),
             f"Fallback mode: {self.settings.fallback.mode}",
@@ -285,7 +429,10 @@ def register(ctx: Any) -> None:
     except SettingsError as exc:
         log.error("paseo-bridge: invalid settings (%s); plugin stays inactive", exc)
         return
-    bridge = Bridge(ctx, settings, Store(_data_dir() / "bridge.db"))
+    data = _data_dir()
+    wake_path = (data / settings.wake_state_file) if settings.wake_state_file else None
+    bridge = Bridge(ctx, settings, Store(data / "bridge.db"),
+                    WakeState(wake_path, profile=getattr(ctx, "profile_name", "") or ""))
     ctx.register_hook("pre_tool_call", bridge.on_pre_tool_call)
     ctx.register_hook("post_compaction", bridge.on_post_compaction)
     ctx.register_command("paseo-bridge", bridge.status_text, description="Status of the Paseo event bridge")

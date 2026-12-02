@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# S5 end to end: Hermes (upstream tag, default v0.23.3) + this plugin in a throwaway Ubuntu 24.04
+# S5 end to end: Hermes (upstream tag, default v0.23.4) + this plugin in a throwaway Ubuntu 24.04
 # container, without an LLM or any account. Builds the release tarball, installs it the way agentbox
 # does (drop-in dir + `hermes plugins enable`), runs `hermes gateway run` and checks: session key in
 # the tool-call path, injection into a gateway-local (hermes-ui style) session, steering, restarts
@@ -12,7 +12,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 name="${NAME:-ab-br-s5}"
 platform="${PLATFORM:-}"
-tag="${HERMES_TAG:-v0.23.3}"
+tag="${HERMES_TAG:-v0.23.4}"
 
 "$root/scripts/release-tarball.sh" > /dev/null
 docker rm -f "$name" > /dev/null 2>&1 || true

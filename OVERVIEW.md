@@ -15,10 +15,11 @@ How the plugin is put together, for contributors and reviewers. User documentati
 | `paseo_bridge/signature.py` | Standard Webhooks and paseo-mcp's own scheme, verify and sign. |
 | `paseo_bridge/store.py` | SQLite (WAL): deliveries, events with status and reason, compaction aliases, steering routes, the poll cursor, pruning. |
 | `paseo_bridge/dispatcher.py` | Filter → store → coalesce per session → rate limit → inject → fallback. Worker thread. |
+| `paseo_bridge/wake_state.py` | `wake-state.json`: sessions waiting for a wake (pending or just injected), for boards. |
 | `paseo_bridge/messages.py` | The text of an injected turn. |
 | `paseo_bridge/config.py` | Settings with defaults and validation. |
 | `tests/` | `unittest`-style, run with `uv run pytest`; `fake_paseo_mcp.py` plays paseo-mcp's HTTP endpoint. No Hermes needed. |
-| `e2e/` | `run-s5.sh`: real Hermes v0.23.3 in Docker with a mock LLM, a fake paseo MCP server and a gateway WebSocket client. |
+| `e2e/` | `run-s5.sh`: real Hermes v0.23.4 in Docker with a mock LLM, a fake paseo MCP server and a gateway WebSocket client. |
 | `scripts/release-tarball.sh` | Reproducible `dist/hermes-paseo-bridge-<version>.tar.gz` + `.sha256`. |
 | `docs/` | GitHub Page. |
 
@@ -27,12 +28,12 @@ How the plugin is put together, for contributors and reviewers. User documentati
 1. **Start.** The model calls `mcp__<server>__paseo_create_agent` (directly or through Hermes' deferred `tool_call`, which Hermes unwraps before hooks run). `pre_tool_call` returns `{"action": "modify", "args": {"labels": …}}`; Hermes shallow-merges it, so only `labels` changes. A `paseo_send_message` call is not changed; the plugin stores `agent_id → session key` instead.
 2. **Event.** paseo-mcp sends a signed delivery `{delivery_id, type, summary, event, events: [...]}`, or the poller gets `{events, next_cursor, gap}` from `paseo_wait_for_events`.
 3. **Receive.** Webhook: signature and timestamp (±300 s) are checked; a `webhook.test` is acknowledged and dropped. Poll: one batch becomes one delivery `poll:<first id>..<last id>`.
-4. **Classify.** Per event: `agent.turn_started`, another type or outcome → `skipped`. A steering route wins; otherwise the label filter applies and the session label is the target. No session key, or another profile's agent → pending for the fallback. Otherwise → pending for `session:<key>`.
+4. **Classify.** Per event: `agent.turn_started`, another type or outcome → `skipped`. A steering route wins; otherwise the label filter applies. A descendant (`parent_agent`) whose parent still runs → `skipped` (unless it asks for a permission). The session key label is the target (`session:<key>`); without one, a `hermes_session_id`/`origin_ref` label → `session-id:<id>`, resolved when due. Nothing to go by, or another profile's agent → pending for the fallback.
 5. **Store.** Delivery id and events are written in one transaction before the HTTP answer. A known delivery id → HTTP 200 `duplicate`; a known event id inside a new delivery is ignored.
 6. **Coalesce.** Pending events wait per target `coalesce_seconds` after the newest one, at most four windows after the first.
 7. **Rate limit.** At most `max_turns_per_minute` turns per session; the rest waits and is merged.
-8. **Inject.** No live host → stays pending, retried every 10 s. A route key (`agent:…`) the gateway's session store does not know → fallback. Otherwise `ctx.inject_message(text, session_key=key)`; `False` → fallback.
-9. **Mark.** `injected` or `fallback` with the reason; `/paseo-bridge` shows the last fallbacks.
+8. **Inject.** No live host → stays pending, retried every 10 s. A `session-id:` target is looked up in the gateway first (unknown → fallback). A route key (`agent:…`) the gateway's session store does not know → fallback. A gateway-local session the gateway let go is brought back on the gateway loop. Then `ctx.inject_message(text, session_key=key)`; `False` → fallback.
+9. **Mark.** `injected` or `fallback` with the reason; `/paseo-bridge` shows the last fallbacks. `wake-state.json` follows every step (pending per session, then `injected_at`).
 
 ## Hermes surfaces used
 
@@ -44,6 +45,7 @@ How the plugin is put together, for contributors and reviewers. User documentati
 | `ctx.get_config`, `ctx.register_command`, `ctx.on_unload`, `ctx.profile_name` | Settings, status, cleanup, profile check. |
 | `gateway.session_context.get_session_env` (public API) | The calling session's route key and ids. |
 | `plugins.plugin_storage.plugin_data_dir` | Where `bridge.db` lives. |
+| `gateway.session_authorities`, `gateway.session_retirement.restore_retired`, `gateway.session_local_recovery` (`restore_local_session`, `owned_receipt`), `session_store.lookup_by_session_id` / `peek_session_id` (guarded, on the gateway loop) | Find a session by id, and bring back a local chat the gateway let go, which `inject_message` would refuse. On any failure the event goes to the fallback with the reason. |
 | `ctx._manager` (read only, guarded) | Whether a gateway or TUI host is live, and the gateway's session store for the unknown-key check. If these internals change, the plugin degrades instead of breaking: it treats the host as live (a refused injection goes to the fallback), and unknown keys are left to Hermes. |
 
 ## Design choices
