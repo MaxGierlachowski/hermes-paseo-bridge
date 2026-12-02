@@ -215,9 +215,10 @@ class Dispatcher:
             return SKIPPED, "", f"type {kind} not selected"
         if kind == "agent.turn_ended" and (event.get("outcome") or "finished") not in s.turn_outcomes:
             return SKIPPED, "", f"outcome {event.get('outcome')} not selected"
-        if kind == "agent.closed" and not s.closed_after_turn and event.get("attentionReason") in ("finished", "error"):
-            # Closed after its turn had ended (a clean-up, an idle agent reaped): its end was reported then.
-            return SKIPPED, "", f"closed after its turn ended ({event.get('attentionReason')}); nothing new"
+        if kind == "agent.closed" and not s.closed_after_turn and self._closed_after_turn(event):
+            # Closed after its turn had ended (a clean-up archiving it, an idle agent reaped): its end was
+            # reported then.
+            return SKIPPED, "", "closed after its turn ended; nothing new"
         labels = event.get("labels") or {}
         agent_id = str(event.get("agentId") or "")
         route = self.store.route(agent_id) if agent_id else None
@@ -248,6 +249,16 @@ class Dispatcher:
         if not key:
             return PENDING, FALLBACK_TARGET, f"agent has no {s.session_key_label} label"
         return PENDING, SESSION_PREFIX + key, None
+
+    def _closed_after_turn(self, event: dict) -> bool:
+        """Was the agent between turns when it closed? The bridge's own history says so best (the last
+        event it saw of the agent: a turn end, not a turn start or a permission request); without one,
+        paseo-mcp's attention reason (finished / error). A reader acknowledging the result clears that
+        reason, so the history comes first."""
+        last = self.store.last_event_type(str(event.get("agentId") or ""))
+        if last is not None:
+            return last in ("agent.turn_ended", "agent.closed")
+        return event.get("attentionReason") in ("finished", "error")
 
     def _parent_of(self, event: dict) -> str:
         return self._parent_in(event.get("labels") or {}) or str(event.get("parentAgentId") or "")

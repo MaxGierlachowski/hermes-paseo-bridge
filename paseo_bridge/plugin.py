@@ -347,7 +347,9 @@ class Bridge:
                 client = McpHttpClient(self.settings.paseo_mcp_url, self.poll_token())
                 self.poller = Poller(client, self.store, self.dispatcher.submit,
                                      timeout_seconds=self.settings.poll_timeout_seconds,
-                                     types=tuple(t for t in self.settings.event_types if t != "agent.turn_started"),
+                                     # turn_started never starts a turn, but tells a close mid-turn from
+                                     # a clean-up after the turn (Dispatcher._closed_after_turn)
+                                     types=tuple(dict.fromkeys((*self.settings.event_types, "agent.turn_started"))),
                                      ready=self._intake_ready)
                 self.poller.start()
         if not self.secret() and self.poller is not None:

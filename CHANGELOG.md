@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- **Fixed:** archiving agents whose result the session had already read still woke the session ("the agent was closed"): reading an agent clears paseo-mcp's attention reason, which 0.2.1 relied on. Whether an agent was between turns when it closed now comes from the bridge's own history first: the long-poll also asks for `agent.turn_started` (stored, never delivered), and a close whose last known event is a turn end is skipped. Without history the attention reason decides, as before. A close during a turn or while a permission waits still wakes the session.
+
 ## 0.2.2
 
 - **Fixed:** every Hermes process that loads the plugin wrote `wake-state.json`, not only the gateway: a CLI command (`hermes plugins enable`, a terminal `hermes chat -q` run) replaced the gateway's file with its own empty one and, on exit, emptied it. Only a process that hosts sessions (a live gateway or TUI host) writes or clears the file now (seen in the live probe of 0.2.1).
