@@ -67,15 +67,15 @@ class Homes:
 
     @classmethod
     def detect(cls, own_home: Path | str | None, owner_home: Path | str | None, own_profile: str) -> "Homes":
-        """The root from the gateway's home (the plugin manager's ``owner_home``), else from the own home
-        (``<root>/profiles/<name>``), else ``$HERMES_HOME`` / ``~/.hermes``."""
-        if owner_home:
-            return cls(owner_home, own_home, own_profile)
-        if own_home:
-            p = Path(own_home)
-            if p.parent.name == "profiles":
-                return cls(p.parent.parent, p, own_profile)
-            return cls(p, p, own_profile)
+        """The root from the profile's home as Hermes names it (the plugin manager's ``owner_home``, which
+        stays ``<root>/profiles/<name>`` when that directory is a link), else from the own home, else
+        ``$HERMES_HOME`` / ``~/.hermes``. ``owner_home`` is the profile's own home, not the gateway's:
+        for every profile but ``default`` the root is two levels up."""
+        for home in (owner_home, own_home):
+            if home and Path(home).parent.name == "profiles":
+                return cls(Path(home).parent.parent, own_home or home, own_profile)
+        if owner_home or own_home:
+            return cls(owner_home or own_home, own_home or owner_home, own_profile)
         return cls(Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes"), None, own_profile)
 
     def home(self, profile: str) -> Path:

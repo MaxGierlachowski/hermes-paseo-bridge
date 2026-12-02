@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3
+
+- **Fixed:** the bridges of profiles other than `default` looked for the other profiles and for the shared `handoffs.json` under their own home (`profiles/<name>/profiles/…`). Hermes' plugin manager sets `owner_home` to the profile's own home, not to the gateway's root, and the bridge took it for the root. Effects: those bridges saw every other profile's bridge as not active, and an agent started by a one-shot chat (`hermes -p <name> chat -q …` from a `terminal` call) did not find the note of the session that ran it, so it woke the one-shot chat instead of that session. The root is now `<root>` of `<root>/profiles/<name>`, from `owner_home` or the own home.
+
 ## 0.3.2
 
 - **Fixed:** a non-interactive `hermes plugins install MaxGierlachowski/hermes-paseo-bridge --enable` was declined with "dependency install skipped". Hermes counts a `[dependency-groups]` table in `pyproject.toml` as packages to install, and asks for consent before installing them. The dev tools (pytest, ruff) are no longer declared there; CI and the README pass them with `uv run --with`. The plugin is standard library only, as before. The e2e job checks that Hermes sees no dependencies to install.

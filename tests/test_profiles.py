@@ -131,6 +131,18 @@ class HomesTest(unittest.TestCase):
         self.assertEqual(self.homes.profile_of_session("nope"), "")
         self.assertEqual(self.homes.first_prompt("work", "local-shot"), "do it")
 
+    def test_detect_from_owner_home(self):
+        # Hermes' plugin manager sets owner_home to the profile's home as named, home_path to the resolved one.
+        elsewhere = Path(self.tmp.name) / "elsewhere" / "work"
+        for own, owner in ((self.root / "profiles" / "work", self.root / "profiles" / "work"),
+                           (elsewhere, self.root / "profiles" / "work"),
+                           (self.root / "profiles" / "work", None)):
+            homes = Homes.detect(own, owner, "work")
+            self.assertEqual(homes.root, self.root)
+            self.assertEqual(homes.shared_dir(), self.root / "plugin-data" / "hermes-paseo-bridge")
+            self.assertEqual(homes.profiles(), ["default", "work"])
+        self.assertEqual(Homes.detect(self.root, self.root, "default").root, self.root)
+
     def test_bridge_live(self):
         self.assertFalse(self.homes.bridge_live("work"))
         beat(self.homes, "work")
@@ -171,7 +183,7 @@ class PlacementTest(unittest.TestCase):
         make_db(self.root / "profiles" / "work", [("local-shot", "oneshot", 2.0, 3.0), ("local-live", "oneshot", 2.0, None)])
         self.bridges = {}
         for profile, home in (("default", self.root), ("work", self.root / "profiles" / "work")):
-            ctx = Ctx(profile, home, self.root)
+            ctx = Ctx(profile, home, home)  # Hermes: owner_home is the profile's own home, not the gateway's
             self.bridges[profile] = plugin.Bridge(ctx, helpers.settings(coalesce_seconds=0), Store(":memory:"))
         self.homes = self.bridges["default"].homes
 
