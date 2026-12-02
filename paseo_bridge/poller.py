@@ -67,12 +67,22 @@ class McpHttpClient:
     def __init__(self, url: str, token: str, *, opener: Callable[..., Any] = urllib.request.urlopen):
         self.url = url
         self.token = token
+        self.unauthorized = False
         self.opener = opener
         self.session_id: str | None = None
         self.protocol = PROTOCOL_VERSION
         self._ids = itertools.count(1)
 
+    def retarget(self, url: str, token: str) -> bool:
+        """Use another endpoint or token (discovery file changed). True when something changed."""
+        if (url, token) == (self.url, self.token):
+            return False
+        self.url, self.token, self.session_id, self.unauthorized = url, token, None, False
+        return True
+
     def _request(self, payload: dict, timeout: float) -> dict | None:
+        if not self.url:
+            raise McpError("no paseo-mcp endpoint")
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -92,6 +102,7 @@ class McpHttpClient:
             if exc.code == 404 and self.session_id:
                 self.session_id = None
                 raise SessionExpired("session not found") from None
+            self.unauthorized = exc.code == 401
             raise McpError(f"HTTP {exc.code}: {detail}") from None
         with resp:
             sid = resp.headers.get("Mcp-Session-Id")
@@ -142,13 +153,16 @@ class Poller:
     """Background thread: wait for events, hand them to ``submit`` as one delivery, save the cursor."""
 
     def __init__(self, client: McpHttpClient, store: Any, submit: Callable[[str, dict], dict], *,
-                 timeout_seconds: int = 25, types: tuple[str, ...] = (), ready: Callable[[], bool] = lambda: True):
+                 timeout_seconds: int = 25, types: tuple[str, ...] = (), ready: Callable[[], bool] = lambda: True,
+                 refresh: Callable[[], str] = lambda: ""):
         self.client = client
         self.store = store
         self.submit = submit
         self.timeout_seconds = timeout_seconds
         self.types = types
         self.ready = ready
+        # Called after a failed call: re-read the endpoint (discovery file); returns why there is none
+        self.refresh = refresh
         self.state = "not started"
         self.gaps = 0
         self.polled = 0
@@ -207,10 +221,22 @@ class Poller:
                 continue
             except Exception as exc:  # network, auth, tool error: keep trying, log once per kind
                 msg = str(exc) or type(exc).__name__
+                before = (self.client.url, self.client.token)
+                try:
+                    missing = self.refresh()
+                except Exception:
+                    missing = ""
+                if missing:
+                    msg = f"waiting for paseo-mcp: {missing}"
+                elif (self.client.url, self.client.token) != before:
+                    log.info("paseo-bridge: paseo-mcp endpoint or token changed; reconnecting to %s", self.client.url)
+                    backoff = 1.0
+                    continue
                 self.state = f"poll failing ({msg}); retrying"
                 if msg != warned:
-                    log.warning("paseo-bridge: polling %s failed: %s; retrying with backoff", self.client.url, msg)
+                    log.warning("paseo-bridge: polling %s failed: %s; retrying with backoff",
+                                self.client.url or "paseo-mcp", msg)
                     warned = msg
                 self.client.session_id = None
                 self._stop.wait(backoff)
-                backoff = min(backoff * 2, 60.0)
+                backoff = min(backoff * 2, 30.0 if missing else 60.0)

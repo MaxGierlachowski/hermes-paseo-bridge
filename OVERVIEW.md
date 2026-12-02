@@ -17,7 +17,9 @@ How the plugin is put together, for contributors and reviewers. User documentati
 | `paseo_bridge/dispatcher.py` | Filter → store → coalesce per session → rate limit → inject → fallback. Worker thread. |
 | `paseo_bridge/wake_state.py` | `wake-state.json`: sessions waiting for a wake (pending or just injected), for boards. |
 | `paseo_bridge/messages.py` | The text of an injected turn. |
-| `paseo_bridge/config.py` | Settings with defaults and validation. |
+| `paseo_bridge/config.py` | Settings with defaults and validation; the receiver port per profile. |
+| `paseo_bridge/discovery.py` | paseo-mcp's local discovery file: URL and read token, loopback only. |
+| `paseo_bridge/profiles.py` | The profiles on the machine: homes, session state from `state.db` (read-only), bridge heartbeats, one-shot handoffs (`hermes -p X chat -q` in a `terminal` call). |
 | `tests/` | `unittest`-style, run with `uv run pytest`; `fake_paseo_mcp.py` plays paseo-mcp's HTTP endpoint. No Hermes needed. |
 | `e2e/` | `run-s5.sh`: real Hermes v0.23.4 in Docker with a mock LLM, a fake paseo MCP server and a gateway WebSocket client. |
 | `scripts/release-tarball.sh` | Reproducible `dist/hermes-paseo-bridge-<version>.tar.gz` + `.sha256`. |
@@ -28,7 +30,7 @@ How the plugin is put together, for contributors and reviewers. User documentati
 1. **Start.** The model calls `mcp__<server>__paseo_create_agent` (directly or through Hermes' deferred `tool_call`, which Hermes unwraps before hooks run). `pre_tool_call` returns `{"action": "modify", "args": {"labels": …}}`; Hermes shallow-merges it, so only `labels` changes. A `paseo_send_message` call is not changed; the plugin stores `agent_id → session key` instead.
 2. **Event.** paseo-mcp sends a signed delivery `{delivery_id, type, summary, event, events: [...]}`, or the poller gets `{events, next_cursor, gap}` from `paseo_wait_for_events`.
 3. **Receive.** Webhook: signature and timestamp (±300 s) are checked; a `webhook.test` is acknowledged and dropped. Poll: one batch becomes one delivery `poll:<first id>..<last id>`.
-4. **Classify.** Per event: `agent.turn_started`, another type or outcome → `skipped`. A steering route wins; otherwise the label filter applies. A descendant (`parent_agent`) whose parent still runs → `skipped` (unless it asks for a permission). The session key label is the target (`session:<key>`); without one, a `hermes_session_id`/`origin_ref` label → `session-id:<id>`, resolved when due. Nothing to go by, or another profile's agent → pending for the fallback.
+4. **Classify.** Per event: `agent.turn_started`, another type or outcome → `skipped`. A steering route wins; otherwise the label filter applies. A descendant (`parent_agent`) whose parent still runs → `skipped` (unless it asks for a permission). The session key label is the target (`session:<key>`); without one, a `hermes_session_id`/`origin_ref` label → `session-id:<id>`, resolved when due. Nothing to go by → pending for the fallback. With several profiles, `Bridge.place` first decides which profile takes the event (own session, the parent of an ended one-shot chat, the profile that has a bare session id); another profile with an active bridge → `skipped`, one without → the default profile's bridge logs it.
 5. **Store.** Delivery id and events are written in one transaction before the HTTP answer. A known delivery id → HTTP 200 `duplicate`; a known event id inside a new delivery is ignored.
 6. **Coalesce.** Pending events wait per target `coalesce_seconds` after the newest one, at most four windows after the first.
 7. **Rate limit.** At most `max_turns_per_minute` turns per session; the rest waits and is merged.

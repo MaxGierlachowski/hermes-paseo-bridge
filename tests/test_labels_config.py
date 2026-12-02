@@ -54,9 +54,12 @@ class LabelTest(unittest.TestCase):
 class ConfigTest(unittest.TestCase):
     def test_defaults_from_empty_settings(self):
         s = load_settings(lambda k, d: d)
-        self.assertEqual(s.listen_port, 8645)
+        self.assertEqual(s.listen_port, -1)
         self.assertEqual(s.filter_labels, {"origin": "hermes"})
-        self.assertEqual(s.fallback.mode, "home")
+        self.assertEqual(s.fallback.mode, "log")
+        self.assertEqual(s.paseo_mcp_discovery, "auto")
+        self.assertEqual(s.handoff_tools, ("terminal",))
+        self.assertEqual(s.ended_sessions, "parent")
         self.assertEqual(s.event_types, ("agent.turn_ended", "agent.permission_requested", "agent.closed"))
         self.assertEqual(s.turn_outcomes, ("finished", "error", "limit"))
         self.assertEqual(s.steer_tools, ("mcp__*__paseo_send_message",))

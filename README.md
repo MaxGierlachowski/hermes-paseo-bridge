@@ -8,7 +8,7 @@ A [Hermes](https://github.com/NousResearch/hermes-agent) plugin. It tags every a
 
 [![Hermes](https://img.shields.io/badge/Hermes-v0.23.4-111827?style=flat-square)](https://github.com/NousResearch/hermes-agent)
 [![Paseo](https://img.shields.io/badge/Paseo-0.17-111827?style=flat-square)](https://paseo.sh)
-[![paseo-mcp](https://img.shields.io/badge/paseo--mcp-%E2%89%A5%200.7-D97757?style=flat-square)](https://github.com/MaxGierlachowski/paseo-mcp)
+[![paseo-mcp](https://img.shields.io/badge/paseo--mcp-%E2%89%A5%200.8-D97757?style=flat-square)](https://github.com/MaxGierlachowski/paseo-mcp)
 [![License](https://img.shields.io/badge/license-MIT-2563EB?style=flat-square)](LICENSE)
 
 [Website](https://maxgierlachowski.github.io/hermes-paseo-bridge/) · [Overview](OVERVIEW.md) · [Changelog](CHANGELOG.md)
@@ -30,6 +30,8 @@ This plugin closes the loop inside Hermes:
 
 |  |  |
 |---|---|
+| **No setup** | Finds paseo-mcp through its local discovery file (paseo-mcp 0.8+): URL and a generated `read` token, re-read when the token is rotated. No `.env`, no token to copy, no webhook to create. Long-poll, log fallback and a port per profile are the defaults. |
+| **Every profile** | Enable it in each Hermes profile; one gateway serves them all, each profile's bridge takes exactly the agents of its own sessions. An agent of a one-shot chat another profile ran (`hermes -p work chat -q …` from the `terminal` tool) reports to the session that ran it once that chat is over. |
 | **Automatic back-reference** | A `pre_tool_call` hook adds `hermes_session_key`, `hermes_profile`, `hermes_session_id`, `hermes_platform` and `origin_ref` to every `paseo_create_agent` call, also when the model calls it through Hermes' deferred `tool_call`. Labels the model passes (`todo`, `card`, ...) stay. |
 | **Agents labelled by hand** | An agent with only `origin_ref` (or `hermes_session_id`) naming a Hermes session id, e.g. started before the plugin was installed or through the Paseo CLI with `--label`, is routed too: the gateway looks the id up. Free-text references (`origin_ref: ops-loop`) go to the fallback as before. |
 | **Agents of agents** | paseo-mcp 0.7 labels an agent started by another agent with `parent_agent` and copies the session labels. Such a descendant wakes the session only when it is blocked or its parent no longer runs; otherwise the parent orchestrates it, and the parent's own end wakes the session. An agent started through Paseo's own `create_agent` (only `paseo.parent-agent-id`, no `origin`) is routed by its nearest labelled ancestor (looked up on the long-poll endpoint). |
@@ -40,40 +42,52 @@ This plugin closes the loop inside Hermes:
 | **Loopback only** | Either a signed webhook to a receiver on `127.0.0.1` (non-loopback addresses are refused), or a long-poll of paseo-mcp's local HTTP endpoint. No public ingress. |
 | **Nothing lost on restart** | Deliveries are on disk before they are acknowledged; pending events and the long-poll cursor survive a Hermes restart. Deliveries and events are deduplicated by id. |
 | **Calm** | Events of one session within 5 seconds become one turn. A per-session rate limit holds the rest back and merges it into the next turn. A busy session queues the update; nothing is interrupted. |
-| **Nothing gets lost quietly** | No session key, another profile, or a refused injection: the event goes to the profile's home channel as a summary (or the log, a URL, or a fixed session), and the reason is logged and stored. |
+| **Nothing gets lost quietly** | No session key, a profile without the bridge, or a refused injection: the event goes to the log (or the profile's home channel, a URL, or a fixed session), and the reason is stored and shown by `/paseo-bridge`. |
 | **Untrusted output stays data** | The agent's last message and error text are quoted and marked as agent output, not instructions. |
 
 ## Requirements
 
 - Hermes **v0.23.4** (tested; v0.23.3 works too; the plugin uses `ctx.inject_message`, `pre_tool_call` `modify`, `post_compaction` and the public `gateway.session_context.get_session_env`). Plugins must run in process (the default `plugins.isolation: in_process`), and the gateway must run (`hermes gateway run`): it hosts the plugin's intake and every local session.
-- [paseo-mcp](https://github.com/MaxGierlachowski/paseo-mcp) **0.4.0 or newer** (**0.7.0** for `parent_agent` and inherited session labels on agents started by agents), as the MCP server Hermes starts agents with, and as the Paseo plugin that sends webhooks (Standard Webhooks signature) or serves `paseo_wait_for_events` over HTTP.
+- [paseo-mcp](https://github.com/MaxGierlachowski/paseo-mcp) **0.8.0 or newer** as a Paseo plugin (local discovery: nothing to configure), as the MCP server Hermes starts agents with. 0.4–0.7 work with a token you configure yourself (see [Connect paseo-mcp](#connect-paseo-mcp)); 0.7 adds `parent_agent` for agents started by agents.
 - Python 3.11+ (Hermes' own). Standard library only, no extra packages.
 
-## Install
+## Install in 1 minute
 
-### From the release tarball (what agentbox does)
+Paseo with the paseo-mcp plugin (0.8+) running, Hermes with its gateway running. Then, for every profile whose chats start Paseo agents:
 
 ```sh
-./scripts/release-tarball.sh          # -> dist/hermes-paseo-bridge-0.1.0.tar.gz + .sha256
-sha256sum -c hermes-paseo-bridge-0.1.0.tar.gz.sha256
-tar -xzf hermes-paseo-bridge-0.1.0.tar.gz -C "$HERMES_HOME/plugins"    # creates plugins/hermes-paseo-bridge/
+hermes plugins install MaxGierlachowski/hermes-paseo-bridge --enable
+hermes config set plugins.entries.hermes-paseo-bridge.allow_gateway_injection true
+```
+
+For all profiles at once:
+
+```sh
+for p in default $(ls ~/.hermes/profiles 2>/dev/null); do
+  hermes -p "$p" plugins install MaxGierlachowski/hermes-paseo-bridge --enable
+  hermes -p "$p" config set plugins.entries.hermes-paseo-bridge.allow_gateway_injection true
+done
+```
+
+That is all. `install --enable` loads the plugin into the running gateway (no restart). The bridge finds paseo-mcp through `~/.paseo/paseo-mcp.local.json` and starts polling; `/paseo-bridge` in a chat says `Long-poll: polling http://127.0.0.1:6790/mcp` and `paseo-mcp endpoint: discovery file …`.
+
+**Why the second line?** `allow_gateway_injection` is Hermes' permission for a plugin to start turns. Hermes v0.23.4 reads it only from `config.yaml` and has no way for a plugin to ask for it at install time (it is not one of the manifest `capabilities` Hermes asks consent for). So it is one explicit line per profile, by design: a person grants it. Without it the bridge keeps the events and says so in its log and in `/paseo-bridge` (with the command to run).
+
+### From the release tarball (offline, agentbox)
+
+```sh
+./scripts/release-tarball.sh          # -> dist/hermes-paseo-bridge-<version>.tar.gz + .sha256
+sha256sum -c hermes-paseo-bridge-<version>.tar.gz.sha256
+tar -xzf hermes-paseo-bridge-<version>.tar.gz -C "$HERMES_HOME/plugins"    # creates plugins/hermes-paseo-bridge/
 hermes plugins enable hermes-paseo-bridge
-hermes plugins list --plain --no-bundled                               # enabled  user  0.1.0  hermes-paseo-bridge
+hermes config set plugins.entries.hermes-paseo-bridge.allow_gateway_injection true
 ```
 
 The tarball has one top-level directory, `hermes-paseo-bridge/`, which is the plugin as Hermes loads it. It needs no network and no `pip install`.
 
-### From GitHub
-
-```sh
-hermes plugins install MaxGierlachowski/hermes-paseo-bridge --enable
-```
-
-Either way, configure it (next section) and restart the gateway once so it loads the plugin.
-
 ## Configuration
 
-Settings live in the profile's `$HERMES_HOME/config.yaml` under `plugins.entries.hermes-paseo-bridge.settings`. Every one has a default, and an environment variable `HERMES_PASEO_BRIDGE_<KEY>` (Hermes loads `$HERMES_HOME/.env` into the gateway's environment) wins over the file. Secrets are never settings: settings only name the variables that hold them.
+None is needed. Settings live in the profile's `$HERMES_HOME/config.yaml` under `plugins.entries.hermes-paseo-bridge.settings`. Every one has a default, and an environment variable `HERMES_PASEO_BRIDGE_<KEY>` (Hermes loads `$HERMES_HOME/.env` into the gateway's environment) wins over the file. Secrets are never settings: settings only name the variables that hold them.
 
 ```yaml
 plugins:
@@ -81,16 +95,16 @@ plugins:
   entries:
     hermes-paseo-bridge:
       allow_gateway_injection: true     # required: lets the plugin start turns (Hermes permission, not a setting)
-      settings:
-        listen_port: 8645               # webhook receiver on 127.0.0.1
-        # paseo_mcp_url: http://127.0.0.1:6790/mcp   # long-poll instead of (or besides) webhooks
-        fallback: {mode: home}          # events without a session: home channel summary, else the log
+      settings: {}                      # all defaults: discovery, long-poll, log fallback
+        # paseo_mcp_url: http://127.0.0.1:6790/mcp   # a fixed endpoint (with a token variable) instead of discovery
+        # listen_port: 8645                          # webhook intake (needs the secret below)
+        # fallback: {mode: home}                     # events nobody takes: home channel summary
 ```
 
 ```sh
 # $HERMES_HOME/.env (0600)
 HERMES_PASEO_BRIDGE_SECRET=<random, at least 16 chars>            # webhook intake; unset = no receiver
-HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN=<paseo-mcp read token>         # long-poll intake only
+HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN=<paseo-mcp read token>         # only with paseo_mcp_url (instead of discovery)
 ```
 
 ### Keys an installer renders
@@ -100,21 +114,26 @@ HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN=<paseo-mcp read token>         # long-poll i
 | Allow the plugin to start turns (**required**) | `plugins.entries.hermes-paseo-bridge.allow_gateway_injection: true` | — | `true` |
 | Enable the plugin | `plugins.enabled: [hermes-paseo-bridge]` (or `hermes plugins enable`) | — | |
 | Webhook receiver address | `settings.listen_host` | `HERMES_PASEO_BRIDGE_LISTEN_HOST` | `127.0.0.1` (loopback only) |
-| Webhook receiver port | `settings.listen_port` | `HERMES_PASEO_BRIDGE_LISTEN_PORT` | `8645` |
+| Webhook receiver port | `settings.listen_port` | `HERMES_PASEO_BRIDGE_LISTEN_PORT` | `-1` (8645 / per profile) |
 | Webhook path | `settings.path` | `HERMES_PASEO_BRIDGE_PATH` | `/paseo/events` |
 | Webhook secret (**secret**) | `settings.secret_env` names the variable | `HERMES_PASEO_BRIDGE_SECRET` | `whsec_…` or 32+ random chars |
 | Webhook signature scheme | `settings.signature` | `HERMES_PASEO_BRIDGE_SIGNATURE` | `standard-webhooks` (or `paseo`) |
+| paseo-mcp discovery file | `settings.paseo_mcp_discovery` | `HERMES_PASEO_BRIDGE_PASEO_MCP_DISCOVERY` | `auto` (or a path, `off`) |
 | paseo-mcp HTTP URL (long-poll) | `settings.paseo_mcp_url` | `HERMES_PASEO_BRIDGE_PASEO_MCP_URL` | `http://127.0.0.1:6790/mcp` |
 | paseo-mcp read token (**secret**) | `settings.paseo_mcp_token_env` names the variable | `HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN` | a `read` token |
 | Long-poll wait per call | `settings.poll_timeout_seconds` | `HERMES_PASEO_BRIDGE_POLL_TIMEOUT_SECONDS` | `25` |
 | Intake start | `settings.listener` | `HERMES_PASEO_BRIDGE_LISTENER` | `auto` |
-| Fallback | `settings.fallback.mode` (`.platform`, `.session_key`, …) | `HERMES_PASEO_BRIDGE_FALLBACK_MODE`, `HERMES_PASEO_BRIDGE_FALLBACK_PLATFORM`, `HERMES_PASEO_BRIDGE_FALLBACK_SESSION_KEY`, `HERMES_PASEO_BRIDGE_FALLBACK_URL`, `HERMES_PASEO_BRIDGE_FALLBACK_SECRET_ENV`, `HERMES_PASEO_BRIDGE_FALLBACK_SIGNATURE` | `home`, `slack` |
+| Fallback | `settings.fallback.mode` (`.platform`, `.session_key`, …) | `HERMES_PASEO_BRIDGE_FALLBACK_MODE`, `HERMES_PASEO_BRIDGE_FALLBACK_PLATFORM`, `HERMES_PASEO_BRIDGE_FALLBACK_SESSION_KEY`, `HERMES_PASEO_BRIDGE_FALLBACK_URL`, `HERMES_PASEO_BRIDGE_FALLBACK_SECRET_ENV`, `HERMES_PASEO_BRIDGE_FALLBACK_SIGNATURE` | `log` (or `home`, `slack`) |
 
-At least one intake is needed: the secret (webhook) or URL + token (long-poll). Both may run at once; an event that arrives both ways makes one turn. Other variables: `HERMES_PASEO_BRIDGE_TOOLS`, `HERMES_PASEO_BRIDGE_STEER_TOOLS`, `HERMES_PASEO_BRIDGE_FILTER_LABELS`, `HERMES_PASEO_BRIDGE_EVENT_TYPES`, `HERMES_PASEO_BRIDGE_TURN_OUTCOMES` (JSON or comma-separated), `HERMES_PASEO_BRIDGE_COALESCE_SECONDS`, `HERMES_PASEO_BRIDGE_MAX_TURNS_PER_MINUTE`, `HERMES_PASEO_BRIDGE_PREVIEW_CHARS`, `HERMES_PASEO_BRIDGE_RETENTION_HOURS`, `HERMES_PASEO_BRIDGE_SESSION_ID_LABELS`, `HERMES_PASEO_BRIDGE_PARENT_LABEL`, `HERMES_PASEO_BRIDGE_DESCENDANTS`, `HERMES_PASEO_BRIDGE_RESTORE_SESSIONS`, `HERMES_PASEO_BRIDGE_WAKE_STATE_FILE`, `HERMES_PASEO_BRIDGE_CLOSED_AFTER_TURN`, `HERMES_PASEO_BRIDGE_SECRET_ENV`, `HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN_ENV`. `plugins.entries.<id>.mcp_allowlist` is **not** needed: the plugin does not call MCP servers through Hermes.
+The long-poll intake runs by default (discovery); a webhook receiver runs in addition when the secret is set. Both may run at once; an event that arrives both ways makes one turn. Other variables: `HERMES_PASEO_BRIDGE_TOOLS`, `HERMES_PASEO_BRIDGE_STEER_TOOLS`, `HERMES_PASEO_BRIDGE_FILTER_LABELS`, `HERMES_PASEO_BRIDGE_EVENT_TYPES`, `HERMES_PASEO_BRIDGE_TURN_OUTCOMES` (JSON or comma-separated), `HERMES_PASEO_BRIDGE_COALESCE_SECONDS`, `HERMES_PASEO_BRIDGE_MAX_TURNS_PER_MINUTE`, `HERMES_PASEO_BRIDGE_PREVIEW_CHARS`, `HERMES_PASEO_BRIDGE_RETENTION_HOURS`, `HERMES_PASEO_BRIDGE_SESSION_ID_LABELS`, `HERMES_PASEO_BRIDGE_PARENT_LABEL`, `HERMES_PASEO_BRIDGE_DESCENDANTS`, `HERMES_PASEO_BRIDGE_RESTORE_SESSIONS`, `HERMES_PASEO_BRIDGE_WAKE_STATE_FILE`, `HERMES_PASEO_BRIDGE_CLOSED_AFTER_TURN`, `HERMES_PASEO_BRIDGE_SECRET_ENV`, `HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN_ENV`, `HERMES_PASEO_BRIDGE_HANDOFF_TOOLS`, `HERMES_PASEO_BRIDGE_ENDED_SESSIONS`. In a gateway that serves several profiles, a profile's own `.env` is not in the process environment; use settings there (or the root profile's `.env`, which applies to every profile). `plugins.entries.<id>.mcp_allowlist` is **not** needed: the plugin does not call MCP servers through Hermes.
 
 ## Connect paseo-mcp
 
-The MCP server Hermes uses (stdio `paseo-mcp`, or its HTTP endpoint) needs nothing special: its `paseo_create_agent` takes `labels`, and it sets `origin` (`originLabel`, default `hermes`) itself. Then pick one intake (or both):
+The MCP server Hermes uses (stdio `paseo-mcp`, or its HTTP endpoint) needs nothing special: its `paseo_create_agent` takes `labels`, and it sets `origin` (`originLabel`, default `hermes`) itself.
+
+**Discovery (default, paseo-mcp 0.8+).** Nothing to do. The paseo-mcp plugin writes `$PASEO_HOME/paseo-mcp.local.json` with its loopback URL and a generated `read` token; the bridge reads it when it has no `paseo_mcp_url` and token of its own, and again whenever the endpoint refuses the token or cannot be reached (rotation with `paseo-mcp-admin local rotate`, another port). See [Security of discovery](#security-of-discovery).
+
+With an older paseo-mcp, or to pin an endpoint, pick one intake (or both):
 
 **Webhook.** In Paseo, **Settings → Plugins → Paseo MCP → Webhooks**, add one:
 
@@ -130,6 +149,30 @@ The MCP server Hermes uses (stdio `paseo-mcp`, or its HTTP endpoint) needs nothi
 Press **Test**: the delivery shows HTTP 200, and Hermes' `agent.log` says `paseo-bridge: test delivery … received`.
 
 **Long-poll.** Create a paseo-mcp token with scope `read` (it includes `paseo_wait_for_events`), put it in `HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN`, and set `paseo_mcp_url` to the plugin's HTTP endpoint (default `http://127.0.0.1:6790/mcp`). No Paseo-side webhook is needed. The plugin keeps a cursor, so events that happen while Hermes restarts arrive afterwards. Prefer it on a box where Hermes may be down for a while: paseo-mcp pauses a webhook endpoint after five failed deliveries in a row and drops events until it is resumed.
+
+### Security of discovery
+
+- **Local only.** The file is mode `600` in Paseo's home (`~/.paseo`, mode `700`) and names a loopback URL; the bridge ignores a file that points anywhere else, so it never sends the token off the machine. Any process of the same user can read it, as it can read Paseo's own credentials next to it.
+- **Read only.** The token has scope `read`: list and read agents, wait for events. It cannot start, steer, answer or stop an agent.
+- **Rotatable.** `paseo-mcp-admin local rotate` (or deleting the file) makes a new token; the old one stops working within seconds and the bridge picks up the new one on its next call. `paseo-mcp-admin local show` prints URL and age, never the token. Switching discovery off in paseo-mcp removes the file and the token.
+- **Never stored by the bridge.** The token stays in paseo-mcp's file; the bridge keeps it in memory only and never logs it.
+
+## Several profiles
+
+Hermes v0.23 runs **one gateway that serves every profile** (`gateway.multiplex_profiles`, the default): crons, local chats and one-shot `hermes -p <name> chat -q` runs of all profiles live in it. A plugin enabled in a profile is loaded once per profile in that process, with the profile's home. So the bridge runs once per profile, each with its own store, cursor, `wake-state.json` and receiver port, and each sees every Paseo event. They all decide the same way which one takes an event:
+
+| The agent's labels say | Taken by |
+|---|---|
+| a session of profile P (`hermes_session_key` / `hermes_profile`) | P's bridge, into that session |
+| … and that session is a one-shot chat or cron run that is **over**, and it was started by a session S through the `terminal` tool (`hermes_parent_session_*`) | S's profile's bridge, into S (when S still runs; else the one-shot session itself, brought back) |
+| only a session id (`origin_ref`, `hermes_session_id`) | the bridge of the profile whose `state.db` has that id; unknown ids: the default profile's bridge (fallback) |
+| a profile whose bridge is not active | the default profile's bridge logs it once ("install it there"); nobody injects |
+
+"Active" means the profile's bridge runs in the gateway: its `wake-state.json` heartbeat is fresh. Whether a session is over comes from the profile's `state.db` (`ended_at`), read-only.
+
+**One-shot chats.** A session that runs `hermes -p work chat -q "…"` through the `terminal` tool (in the background or not) is noted by its bridge (`handoffs.json` in the default profile's plugin data: profile, time, a hash of the prompt, the session; kept a day). The one-shot chat itself runs in the gateway as a session of profile `work`; when it starts a Paseo agent, `work`'s bridge finds the note (same prompt, or the only chat started in that window) and adds `hermes_parent_session_key`, `hermes_parent_session_id` and `hermes_parent_profile` to the agent. While the one-shot chat still runs, its agent wakes the chat; once it is over (the usual case: "start an agent and report"), the agent's end goes to the session that ran it, with a line naming the one-shot chat. Hermes passes no `HERMES_*` variables of the starting session to the one-shot chat, hence the note. Setting `ended_sessions: session` keeps every update in the one-shot session instead.
+
+**Ports and cursors.** The long-poll cursor is in each profile's `bridge.db`; the webhook receiver (only with a secret) listens on 8645 in the default profile and on a stable port in 8646–8745 in a named one (`listen_port: -1`).
 
 ## Everyday use
 
@@ -161,10 +204,11 @@ All under `plugins.entries.hermes-paseo-bridge.settings`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `listen_host`, `listen_port`, `path` | `127.0.0.1`, `8645`, `/paseo/events` | Where paseo-mcp posts. Loopback only. |
+| `listen_host`, `listen_port`, `path` | `127.0.0.1`, `-1`, `/paseo/events` | Where paseo-mcp posts (only with a secret). Loopback only. `-1`: 8645 in the default profile, a stable port in 8646–8745 in a named one; `0`: any free port. |
 | `secret_env` | `HERMES_PASEO_BRIDGE_SECRET` | Variable with the webhook secret. Without it the receiver stays off. |
 | `signature` | `standard-webhooks` | Or `paseo` (paseo-mcp's own scheme). |
-| `paseo_mcp_url` | empty | paseo-mcp's HTTP endpoint for long-poll intake. |
+| `paseo_mcp_url` | empty | A fixed paseo-mcp HTTP endpoint for long-poll intake (with the token variable). Empty: discovery. |
+| `paseo_mcp_discovery` | `auto` | paseo-mcp's discovery file: `auto` (`$PASEO_MCP_DISCOVERY`, else `$PASEO_HOME/paseo-mcp.local.json`, else `~/.paseo/paseo-mcp.local.json`), a path, or `off`. |
 | `paseo_mcp_token_env` | `HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN` | Variable with the paseo-mcp token. |
 | `poll_timeout_seconds` | `25` | Wait per `paseo_wait_for_events` call. |
 | `listener` | `auto` | `auto` starts intake once the gateway (or a TUI host) is live; `always`; `never` (labels only). |
@@ -177,6 +221,8 @@ All under `plugins.entries.hermes-paseo-bridge.settings`:
 | `descendants` | `parent_idle` | `parent_idle`: a descendant's turn end or close wakes the session only when its parent is not running (or unknown); a permission request always does. `always`: every agent wakes the session. |
 | `restore_sessions` | `true` | Bring a gateway-local session back before injecting (Hermes lets a chat with no viewer go after a while and refuses injections into it). |
 | `wake_state_file` | `wake-state.json` | Sessions waiting for a wake, in `$HERMES_HOME/plugin-data/hermes-paseo-bridge/`. Empty: no file. |
+| `handoff_tools` | `["terminal"]` | Tool calls whose `hermes -p <name> chat -q` runs are noted, so the one-shot chat's agents know who ran it. `[]` turns it off. |
+| `ended_sessions` | `parent` | An agent whose session is over: `parent` = the session that ran that one-shot chat takes the update while it runs, else the ended session (brought back); `session` = always the ended session. |
 | `filter_labels` | `{origin: hermes}` | Only events of agents with all of these labels (steered agents always pass). |
 | `event_types` | `agent.turn_ended`, `agent.permission_requested`, `agent.closed` | Event types that become a turn. `agent.turn_started` never does. |
 | `turn_outcomes` | `finished`, `error`, `limit` | Which `turn_ended` outcomes count (`canceled` is off). |
@@ -186,14 +232,14 @@ All under `plugins.entries.hermes-paseo-bridge.settings`:
 | `preview_chars` | `600` | Characters of the agent's last message in the turn (paseo-mcp sends a preview when its `events.previewChars` > 0). |
 | `instructions` | see above | Closing line of every injected message. |
 | `retention_hours` | `72` | How long delivery and event ids and steering routes are kept. |
-| `fallback` | `{mode: home}` | See below. |
+| `fallback` | `{mode: log}` | See below. |
 
 ### Fallback
 
 | `mode` | What happens | Extra keys |
 |---|---|---|
+| `log` (default) | A warning per batch in `agent.log`, with the reason and the event summaries. | — |
 | `home` | A summary goes to the profile's home channel (`/sethome`, `platforms.<p>.home_channel`), the first one or the one of `platform`. Without a home channel: the log. | `platform` |
-| `log` | A warning per batch in `agent.log`, with the reason and the event summaries. | — |
 | `forward` | The event is posted, signed, to a URL, e.g. a Hermes webhook route. One request per event; `webhook-id` = `bridge-<event id>`; the reason is in `bridge.reason`. | `url`, `secret_env`, `signature`, `attempts`, `timeout_seconds` |
 | `session` | The update goes into one fixed session, with the reason on top. | `session_key` |
 
@@ -219,7 +265,7 @@ Hermes session ──paseo_create_agent / paseo_send_message──▶ pre_tool_c
 - **Compaction.** If a session's id changes through compaction, later events follow it (`post_compaction` hook).
 - **Checks before injecting.** A route key the gateway does not know goes to the fallback instead of being accepted and dropped later. Hermes itself refuses keys of another profile; that also ends in the fallback with the reason.
 
-See [OVERVIEW.md](OVERVIEW.md) for the code layout.
+See [OVERVIEW.md](OVERVIEW.md) for the code layout and [docs/adr/0001-every-profile-zero-config.md](docs/adr/0001-every-profile-zero-config.md) for why it works this way across profiles.
 
 ## Verified
 
@@ -231,7 +277,8 @@ See [OVERVIEW.md](OVERVIEW.md) for the code layout.
 - **paseo-mcp restart.** Its event buffer and cursor epoch are in memory. Events that happen while paseo-mcp restarts are lost on every intake; the long-poll logs the gap and the agents that wait for attention.
 - **Webhook pause.** After five failed deliveries in a row paseo-mcp pauses a webhook endpoint and drops events until it is resumed in its settings. Use long-poll if Hermes may be down for longer.
 - **Home channel.** The `home` fallback needs a messaging platform with a home channel and a human message already in that chat (Hermes refuses to start a plugin turn in a chat no person has written in). Otherwise events without a session are logged.
-- **One intake per profile.** Each Hermes profile that enables the plugin needs its own `listen_port` (and webhook) or its own cursor.
+- **Several profiles.** Each profile's bridge polls on its own (one long-poll per profile). Steering an agent from a session of another profile than the one that started it (`paseo_send_message` across profiles) is remembered only by the steering profile's bridge; the starting profile's bridge still reports to its own session too. Linking a one-shot chat to the session that ran it relies on the `terminal` call and the prompt; two one-shot chats of the same profile with the same prompt started within three minutes of each other cannot be told apart (the newest note wins), and a chat started any other way (a script, cron, another app) has no parent.
+- **Permission per profile.** `allow_gateway_injection` must be set in every profile (see [Install](#install-in-1-minute)); Hermes has no way to grant it at install time.
 - **Agents started outside paseo-mcp.** An agent started with the plain Paseo CLI carries no labels unless given (`--label origin=hermes --label origin_ref=<session id>`); without them it cannot be routed. A descendant started through paseo-mcp inside a Paseo agent is labelled automatically (paseo-mcp 0.7).
 - **Labels are visible in Paseo.** The session key names the platform and chat ids. Treat Paseo labels as internal data.
 - **Security.** Keep the secret and token in `.env`, and grant `allow_gateway_injection` only to this plugin. Injected text cannot run slash commands or approve tools; it is conversational input.

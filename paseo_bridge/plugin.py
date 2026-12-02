@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings, SettingsError, load_settings, with_env
+from .discovery import Endpoint, discovery_path, read_discovery
 from .dispatcher import Dispatcher
 from .labels import SessionRef, bridge_labels, tool_matches
 from .poller import McpHttpClient, Poller
+from .profiles import ROOT_PROFILE, Handoffs, Homes, hermes_runs, profile_of_key, resolve_prompt, session_id_of_key
 from .receiver import Receiver
 from .store import Store
 from .version import VERSION
@@ -37,7 +39,7 @@ def _session_env(name: str) -> str:
         return os.environ.get(name, "")
 
 
-def current_session(profile: str, session_id: str = "") -> SessionRef:
+def current_session(profile: str, session_id: str = "", parent: "tuple[str, str, str] | None" = None) -> SessionRef:
     """The session the running tool call belongs to, read from Hermes' per-turn context.
 
     ``get_session_env`` is Hermes' public reader of the task-local session context (the same ContextVar
@@ -52,25 +54,43 @@ def current_session(profile: str, session_id: str = "") -> SessionRef:
         platform=_session_env("HERMES_SESSION_PLATFORM") or _session_env("HERMES_SESSION_SOURCE"),
         chat_id=_session_env("HERMES_SESSION_CHAT_ID"),
         thread_id=_session_env("HERMES_SESSION_THREAD_ID"),
+        parent_session_key=parent[0] if parent else "",
+        parent_session_id=parent[1] if parent else "",
+        parent_profile=parent[2] if parent else "",
     )
 
 
 class Bridge:
-    def __init__(self, ctx: Any, settings: Settings, store: Store, wake_state: WakeState | None = None):
+    def __init__(self, ctx: Any, settings: Settings, store: Store, wake_state: WakeState | None = None,
+                 homes: Homes | None = None):
         self.ctx = ctx
         self.settings = settings
         self.store = store
         self.profile = getattr(ctx, "profile_name", "") or ""
         self.wake_state = wake_state or WakeState(None, profile=self.profile)
+        # Captured here, in the profile's own scope: the bridge's threads run in the gateway's root scope.
+        manager = getattr(ctx, "_manager", None)
+        self.homes = homes
+        if self.homes is None and manager is not None and getattr(manager, "home_path", None) is not None:
+            self.homes = Homes.detect(manager.home_path, getattr(manager, "owner_home", None), self.profile)
+        self.handoffs = Handoffs(self.homes.shared_dir() / "handoffs.json") if self.homes else None
+        self._parents: dict[str, "tuple[str, str, str] | None"] = {}
+        self.is_root = self.profile in ("", ROOT_PROFILE)
+        multi = self.homes is not None
         self.dispatcher = Dispatcher(settings, store, self.inject, own_profile=self.profile,
                                      inject_home=self.inject_home, resolve_session=self.resolve_session,
                                      agent_info=self.agent_info, wake_state=self.wake_state,
-                                     session_id_for=self.session_id_for)
+                                     session_id_for=self.session_id_for,
+                                     place=self.place if multi else None,
+                                     peer_live=self.homes.bridge_live if multi else None, root=self.is_root)
         self._lookup_client: McpHttpClient | None = None
         self._lookup_lock = threading.Lock()
         self._agent_cache: dict[str, tuple[float, dict | None]] = {}
         self.restored = 0
-        self.receiver = Receiver(settings, self.dispatcher, self.secret, self.status_counts)
+        self.receiver = Receiver(settings, self.dispatcher, self.secret, self.status_counts, profile=self.profile)
+        self._endpoint_lock = threading.Lock()
+        self._endpoint: Endpoint | None = None
+        self.endpoint_problem = ""
         self.poller: Poller | None = None
         self._stop = threading.Event()
         self._listener_thread: threading.Thread | None = None
@@ -138,7 +158,8 @@ class Bridge:
         """Best effort: is a gateway route key in the gateway's session store? None = cannot tell.
 
         Only for ``agent:...`` route keys; other keys belong to a TUI host and are left to inject_message."""
-        if not key.startswith("agent:"):
+        if not key.startswith("agent:") or LOCAL_ROUTE in key or not self.is_root:
+            # Local sessions live in the session authority, other profiles' chats in their own stores.
             return None
         try:
             host = getattr(self._manager(), "_gateway_message_injector", None)
@@ -259,7 +280,8 @@ class Bridge:
         """Status and labels of another agent (a parent), asked from paseo-mcp's HTTP endpoint (the
         long-poll one), cached a few seconds. None when there is no endpoint or it cannot tell; a
         deleted agent counts as closed."""
-        if not self.settings.paseo_mcp_url or not self.poll_token():
+        endpoint = self.endpoint()
+        if endpoint is None:
             return None
         now = time.time()
         hit = self._agent_cache.get(agent_id)
@@ -267,13 +289,17 @@ class Bridge:
             return hit[1]
         with self._lookup_lock:
             if self._lookup_client is None:
-                self._lookup_client = McpHttpClient(self.settings.paseo_mcp_url, self.poll_token())
+                self._lookup_client = McpHttpClient(endpoint.url, endpoint.token)
+            else:
+                self._lookup_client.retarget(endpoint.url, endpoint.token)
             try:
                 agent = self._lookup_client.call_tool("paseo_get_agent", {"agent_id": agent_id}, timeout=10)
                 info = ({"status": str(agent.get("status") or "") or None, "labels": dict(agent.get("labels") or {})}
                         if isinstance(agent, dict) else None)
             except Exception as exc:
                 self._lookup_client.session_id = None
+                if self._lookup_client.unauthorized:
+                    self.refresh_endpoint()
                 info = {"status": "closed", "labels": {}} if "not found" in str(exc).lower() else None
         self._agent_cache[agent_id] = (now, info)
         return info
@@ -292,16 +318,108 @@ class Bridge:
     def secret(self) -> str:
         return os.environ.get(self.settings.secret_env, "") if self.settings.secret_env else ""
 
+    # ------------------------------------------------------------------ profiles
+
+    def place(self, labels: dict, key: str, profile: str) -> "tuple[str, str, str]":
+        """Which profile's session takes an agent's events; the same answer in every profile's bridge.
+
+        A session key names its profile. An agent of a one-shot chat (``hermes -p <name> chat -q``) or a
+        cron run that is over reports to the session that started that chat while that one still runs
+        (``ended_sessions: parent``); otherwise to its own session, which the gateway brings back. An
+        agent known only by a session id belongs to the profile whose state.db has that id (the default
+        profile when none does)."""
+        homes, s = self.homes, self.settings
+        if homes is None:
+            return profile, key, ""
+        p = s.label_prefix
+        if not profile and key:
+            profile = profile_of_key(key)
+        if not key:
+            sid = next((str(labels[n]) for n in s.session_id_labels if labels.get(n)), "")
+            if not profile:
+                profile = (homes.profile_of_session(sid, prefer=self.profile or ROOT_PROFILE) if sid else "") or ROOT_PROFILE
+            return profile, key, ""
+        parent_key = str(labels.get(f"{p}parent_session_key") or "")
+        if s.ended_sessions == "parent" and parent_key:
+            sid = str(labels.get(f"{p}session_id") or "") or session_id_of_key(key)
+            mine = homes.session_state(profile or ROOT_PROFILE, sid)
+            if mine.exists and mine.ended:
+                parent_profile = str(labels.get(f"{p}parent_profile") or "") or profile_of_key(parent_key) or ROOT_PROFILE
+                parent_sid = str(labels.get(f"{p}parent_session_id") or "") or session_id_of_key(parent_key)
+                theirs = homes.session_state(parent_profile, parent_sid)
+                if not (theirs.exists and theirs.ended):
+                    return parent_profile, parent_key, f"session {sid} is over; the session that started it takes it"
+        return profile, key, ""
+
+    def parent_of(self, session_id: str) -> "tuple[str, str, str] | None":
+        """(key, id, profile) of the session that started this one-shot chat through the terminal tool."""
+        if not session_id or self.homes is None or self.handoffs is None:
+            return None
+        if session_id in self._parents:
+            return self._parents[session_id]
+        found = None
+        try:
+            state = self.homes.session_state(self.profile or ROOT_PROFILE, session_id)
+            if state.exists and state.source == "oneshot":
+                prompt = self.homes.first_prompt(self.profile or ROOT_PROFILE, session_id)
+                hit = self.handoffs.find(child_profile=self.profile or ROOT_PROFILE, started_at=state.started_at, prompt=prompt)
+                if hit and hit.get("parent_session_key"):
+                    found = (str(hit["parent_session_key"]), str(hit.get("parent_session_id") or ""),
+                             str(hit.get("parent_profile") or ""))
+        except Exception:
+            log.debug("paseo-bridge: looking up the parent of %s failed", session_id, exc_info=True)
+        self._parents[session_id] = found
+        return found
+
+    def _record_handoff(self, args: Any, session_id: str) -> None:
+        """A terminal call that runs ``hermes -p <profile> chat -q``: note which session starts it."""
+        if self.handoffs is None or not isinstance(args, dict):
+            return
+        command = str(args.get("command") or "")
+        if "hermes" not in command or "chat" not in command:
+            return
+        session = current_session(self.profile, session_id)
+        if not session.session_key:
+            return
+        for run in hermes_runs(command):
+            if run["profile"] == (self.profile or ROOT_PROFILE):
+                continue  # a chat of this very profile is not another profile's one-shot
+            prompt = resolve_prompt(run["prompt"], str(args.get("workdir") or ""))
+            self.handoffs.record(child_profile=run["profile"], prompt=prompt,
+                                 parent_session_key=session.session_key, parent_session_id=session.session_id,
+                                 parent_profile=self.profile or ROOT_PROFILE)
+            log.info("paseo-bridge: session %s starts a one-shot chat of profile %s", session.session_key, run["profile"])
+
+    def grant_command(self) -> str:
+        where = "" if self.is_root else f" -p {self.profile}"
+        return f"hermes{where} config set plugins.entries.{PLUGIN_NAME}.allow_gateway_injection true"
+
+    def injection_allowed(self) -> bool | None:
+        """Hermes' own check of ``plugins.entries.<id>.allow_gateway_injection`` (None: cannot tell)."""
+        check = getattr(self.ctx, "_gateway_injection_allowed", None)
+        if not callable(check):
+            return None
+        try:
+            return bool(check())
+        except Exception:
+            return None
+
     # ------------------------------------------------------------------ hooks
 
     def on_pre_tool_call(self, tool_name: str = "", args: Any = None, task_id: str = "", **kwargs: Any) -> Any:
         name = str(tool_name or "")
+        if self.settings.handoff_tools and tool_matches(name, self.settings.handoff_tools):
+            self._record_handoff(args, str(kwargs.get("session_id") or ""))
+            return None
         if self.settings.steer_tools and tool_matches(name, self.settings.steer_tools):
             self._record_steer(name, args, str(kwargs.get("session_id") or ""))
             return None
         if not tool_matches(name, self.settings.tools):
             return None
         session = current_session(self.profile, str(kwargs.get("session_id") or ""))
+        parent = self.parent_of(session.session_id)
+        if parent is not None:
+            session = current_session(self.profile, session.session_id, parent)
         labels = bridge_labels((args or {}).get("labels") if isinstance(args, dict) else None, session, self.settings)
         if labels is None:
             log.info("paseo-bridge: %s called outside a session; agent gets no session label", tool_name)
@@ -333,25 +451,63 @@ class Bridge:
         env = self.settings.paseo_mcp_token_env
         return os.environ.get(env, "") if env else ""
 
+    def _find_endpoint(self) -> "tuple[Endpoint | None, str]":
+        """Where to long-poll: paseo_mcp_url plus the token variable when both are set, else paseo-mcp's
+        local discovery file (no configuration at all)."""
+        url, token = self.settings.paseo_mcp_url, self.poll_token()
+        if url and token:
+            return Endpoint(url=url, token=token, source="settings"), ""
+        found, why = read_discovery(discovery_path(self.settings.paseo_mcp_discovery))
+        if found is not None and url and found.url != url:
+            return None, f"paseo_mcp_url is {url} but {self.settings.paseo_mcp_token_env} is empty"
+        if found is None and url and not token:
+            why = f"{self.settings.paseo_mcp_token_env} is empty and {why}"
+        return found, why
+
+    def endpoint(self) -> Endpoint | None:
+        with self._endpoint_lock:
+            if self._endpoint is None:
+                self._endpoint, self.endpoint_problem = self._find_endpoint()
+            return self._endpoint
+
+    def refresh_endpoint(self) -> str:
+        """Read the endpoint again (after a refused token or a failed call) and point the clients at it.
+        Returns why there is none, or ""."""
+        with self._endpoint_lock:
+            self._endpoint, self.endpoint_problem = self._find_endpoint()
+            found = self._endpoint
+        if found is None:
+            return self.endpoint_problem
+        if self.poller is not None:
+            self.poller.client.retarget(found.url, found.token)
+        if self._lookup_client is not None:
+            self._lookup_client.retarget(found.url, found.token)
+        return ""
+
+    def intake_possible(self) -> bool:
+        return bool(self.settings.paseo_mcp_url or discovery_path(self.settings.paseo_mcp_discovery))
+
     def start(self) -> None:
+        if self.injection_allowed() is False:
+            log.warning("paseo-bridge (profile %s): Hermes does not let this plugin start turns yet; events are "
+                        "kept until it may. Allow it once: %s", self.profile or ROOT_PROFILE, self.grant_command())
         self.dispatcher.restore()
         self.dispatcher.start()
         if self.settings.listener == "never":
             self.listener_state = "off (listener: never)"
             return
-        if self.settings.paseo_mcp_url:
-            if not self.poll_token():
-                log.error("paseo-bridge: paseo_mcp_url is set but %s is empty; not polling",
-                          self.settings.paseo_mcp_token_env)
-            else:
-                client = McpHttpClient(self.settings.paseo_mcp_url, self.poll_token())
-                self.poller = Poller(client, self.store, self.dispatcher.submit,
-                                     timeout_seconds=self.settings.poll_timeout_seconds,
-                                     # turn_started never starts a turn, but tells a close mid-turn from
-                                     # a clean-up after the turn (Dispatcher._closed_after_turn)
-                                     types=tuple(dict.fromkeys((*self.settings.event_types, "agent.turn_started"))),
-                                     ready=self._intake_ready)
-                self.poller.start()
+        if self.intake_possible():
+            found = self.endpoint()
+            client = McpHttpClient(found.url if found else "", found.token if found else "")
+            self.poller = Poller(client, self.store, self.dispatcher.submit,
+                                 timeout_seconds=self.settings.poll_timeout_seconds,
+                                 # turn_started never starts a turn, but tells a close mid-turn from
+                                 # a clean-up after the turn (Dispatcher._closed_after_turn)
+                                 types=tuple(dict.fromkeys((*self.settings.event_types, "agent.turn_started"))),
+                                 ready=self._intake_ready, refresh=self.refresh_endpoint)
+            if found is None:
+                log.info("paseo-bridge: no paseo-mcp endpoint yet (%s); waiting for it", self.endpoint_problem)
+            self.poller.start()
         if not self.secret() and self.poller is not None:
             self.listener_state = f"off ({self.settings.secret_env} not set; long-poll only)"
             return
@@ -402,16 +558,27 @@ class Bridge:
         c = self.store.counts()
         p = self.poller
         poll = f"{p.state} ({p.polled} events, {p.gaps} gaps)" if p else "off"
+        found = self._endpoint
+        source = ("discovery file " + found.source if found and found.source != "settings"
+                  else "settings" if found else self.endpoint_problem or "none")
         lines = [
             f"hermes-paseo-bridge {VERSION} (profile {self.profile or '?'})",
             f"Listener: {self.listener_state}",
             f"Long-poll: {poll}",
+            f"paseo-mcp endpoint: {source}",
             f"Injection host: {'ready' if self.host_ready() else 'none'}",
+            "Injection allowed: " + {True: "yes", None: "unknown"}.get(
+                self.injection_allowed(), f"NO - run: {self.grant_command()}"),
             f"Agents labelled since start: {self.labelled}; steered: {self.steered}; sessions brought back: {self.restored}",
             f"Deliveries kept: {c['deliveries']}; events: "
             + (", ".join(f"{k} {v}" for k, v in sorted(c["events"].items())) or "none"),
             f"Fallback mode: {self.settings.fallback.mode}",
         ]
+        if self.homes is not None:
+            peers = [f"{p} {'active' if self.homes.bridge_live(p) else 'not active'}"
+                     for p in self.homes.profiles() if p != (self.profile or ROOT_PROFILE)]
+            if peers:
+                lines.append("Other profiles' bridges: " + ", ".join(peers))
         waiting = self.dispatcher.pending_targets()
         if waiting:
             lines.append("Waiting: " + ", ".join(f"{t} ({n})" for t, n in waiting.items()))
