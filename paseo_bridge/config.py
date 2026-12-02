@@ -25,7 +25,7 @@ ENV_OVERRIDES = (
     "paseo_mcp_url", "paseo_mcp_token_env", "poll_timeout_seconds",
     "tools", "steer_tools", "filter_labels", "event_types", "turn_outcomes",
     "coalesce_seconds", "max_turns_per_minute", "preview_chars", "retention_hours",
-    "session_id_labels", "parent_label", "descendants", "restore_sessions", "wake_state_file",
+    "session_id_labels", "parent_label", "descendants", "restore_sessions", "wake_state_file", "closed_after_turn",
 )
 FALLBACK_ENV_OVERRIDES = ("mode", "platform", "url", "secret_env", "signature", "session_key")
 
@@ -96,6 +96,8 @@ class Settings:
     filter_labels: dict[str, str] = field(default_factory=lambda: {"origin": "hermes"})
     event_types: tuple[str, ...] = ("agent.turn_ended", "agent.permission_requested", "agent.closed")
     turn_outcomes: tuple[str, ...] = ("finished", "error", "limit")
+    # agent.closed of an agent whose turn had already ended (finished or failed) starts a turn too
+    closed_after_turn: bool = False
     # Pacing
     coalesce_seconds: float = 5.0
     max_turns_per_minute: int = 6
@@ -269,6 +271,7 @@ def load_settings(get: Callable[[str, Any], Any]) -> Settings:
         filter_labels=_str_dict(get("filter_labels", d.filter_labels), "filter_labels"),
         event_types=_str_tuple(get("event_types", list(d.event_types)), "event_types"),
         turn_outcomes=_str_tuple(get("turn_outcomes", list(d.turn_outcomes)), "turn_outcomes"),
+        closed_after_turn=_bool(get("closed_after_turn", d.closed_after_turn), "closed_after_turn"),
         coalesce_seconds=_number(get("coalesce_seconds", d.coalesce_seconds), "coalesce_seconds", minimum=0),
         max_turns_per_minute=_number(get("max_turns_per_minute", d.max_turns_per_minute), "max_turns_per_minute",
                                      minimum=1, integer=True),

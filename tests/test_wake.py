@@ -128,6 +128,31 @@ class SessionIdRoutingTest(Base):
         self.assertEqual(self.store.status_of("evt:ep1:1")[0], FALLBACK)
 
 
+class ClosedAfterTurnTest(Base):
+    def test_close_of_an_agent_that_had_finished_is_skipped(self):
+        d = self.make(coalesce_seconds=0)
+        for i, reason in enumerate(("finished", "error"), start=1):
+            d.submit(f"d{i}", delivery(event(i, type_="agent.closed", labels=only({"origin_ref": LOCAL_ID}),
+                                             attentionReason=reason)))
+            status, why = self.store.status_of(f"evt:ep1:{i}")
+            self.assertEqual(status, SKIPPED)
+            self.assertIn("closed after its turn ended", why)
+
+    def test_close_during_a_turn_or_a_permission_wakes(self):
+        d = self.make(coalesce_seconds=0)
+        d.submit("d1", delivery(event(1, type_="agent.closed", labels=only({"origin_ref": LOCAL_ID}), attentionReason=None)))
+        d.submit("d2", delivery(event(2, agent="a2", type_="agent.closed", labels=only({"origin_ref": LOCAL_ID}),
+                                      attentionReason="permission")))
+        self.assertEqual(self.store.status_of("evt:ep1:1")[0], PENDING)
+        self.assertEqual(self.store.status_of("evt:ep1:2")[0], PENDING)
+
+    def test_closed_after_turn_on(self):
+        d = self.make(closed_after_turn=True, coalesce_seconds=0)
+        d.submit("d1", delivery(event(1, type_="agent.closed", labels=only({"origin_ref": LOCAL_ID}),
+                                      attentionReason="finished")))
+        self.assertEqual(self.store.status_of("evt:ep1:1")[0], PENDING)
+
+
 class ParentRuleTest(Base):
     def child(self, seq, type_="agent.turn_ended", **extra):
         return event(seq, agent="child", type_=type_,
