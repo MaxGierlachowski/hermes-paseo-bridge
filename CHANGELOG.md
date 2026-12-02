@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- **Fixed:** closing an agent whose turn had already ended (a clean-up job archiving finished agents, Paseo reaping an idle one) woke its session with "the agent was closed", long after its result was handled. `agent.closed` with `attentionReason` `finished`/`error` is now skipped; a close during a turn or while a permission waits still wakes the session. Setting `closed_after_turn` (default `false`) restores the old behaviour.
+
 ## 0.2.0
 
 Every end of a session's helpers wakes that session, and boards can tell the wake is on its way. Tested against Hermes v0.23.4.

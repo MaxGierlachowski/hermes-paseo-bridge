@@ -1,5 +1,5 @@
 name: hermes-paseo-bridge
-version: 0.2.0
+version: 0.2.1
 manifest_version: 2
 api_version: 1
 description: Paseo agent events continue the Hermes session that started the agent
@@ -32,6 +32,7 @@ config_schema:
   filter_labels: {type: dict, default: {origin: hermes}, description: "Only events of agents with all these labels"}
   event_types: {type: list, default: [agent.turn_ended, agent.permission_requested, agent.closed], description: "Event types that start a turn (agent.turn_started never does)"}
   turn_outcomes: {type: list, default: [finished, error, limit], description: "turn_ended outcomes that start a turn"}
+  closed_after_turn: {type: bool, default: false, description: "agent.closed of an agent whose turn had already ended (finished/error) starts a turn too"}
   coalesce_seconds: {type: float, default: 5, description: "Wait this long after an event for more of the same session"}
   max_turns_per_minute: {type: int, default: 6, description: "Injected turns per session and minute; more events wait and are merged"}
   preview_chars: {type: int, default: 600, description: "Characters of the agent's last message shown in the turn"}

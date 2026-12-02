@@ -58,7 +58,7 @@ class FilterTest(Base):
 
     def test_limit_and_closed_are_delivered_by_default(self):
         d = self.make()
-        res = d.submit("d1", delivery(event(1, outcome="limit", error="usage limit"), event(2, type_="agent.closed", agent="agent-2")))
+        res = d.submit("d1", delivery(event(1, outcome="limit", error="usage limit"), event(2, type_="agent.closed", agent="agent-2", attentionReason=None)))  # closed mid-turn
         self.assertEqual(res["queued"], 2)
         self.run_until_idle(10)
         self.assertEqual(len(self.inject.calls), 1)

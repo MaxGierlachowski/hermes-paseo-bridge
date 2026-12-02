@@ -215,6 +215,9 @@ class Dispatcher:
             return SKIPPED, "", f"type {kind} not selected"
         if kind == "agent.turn_ended" and (event.get("outcome") or "finished") not in s.turn_outcomes:
             return SKIPPED, "", f"outcome {event.get('outcome')} not selected"
+        if kind == "agent.closed" and not s.closed_after_turn and event.get("attentionReason") in ("finished", "error"):
+            # Closed after its turn had ended (a clean-up, an idle agent reaped): its end was reported then.
+            return SKIPPED, "", f"closed after its turn ended ({event.get('attentionReason')}); nothing new"
         labels = event.get("labels") or {}
         agent_id = str(event.get("agentId") or "")
         route = self.store.route(agent_id) if agent_id else None
