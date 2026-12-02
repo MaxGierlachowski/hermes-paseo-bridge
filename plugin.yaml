@@ -1,5 +1,5 @@
 name: hermes-paseo-bridge
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 api_version: 1
 description: Paseo agent events continue the Hermes session that started the agent
@@ -24,6 +24,11 @@ config_schema:
   steer_tools: {type: list, default: ["mcp__*__paseo_send_message"], description: "Tool names (globs) whose agent_id then reports to the calling session"}
   label_prefix: {type: str, default: "hermes_", description: "Prefix of the labels the bridge sets"}
   extra_labels: {type: dict, default: {origin_ref: session_id, hermes_chat_id: chat_id, hermes_thread_id: thread_id}, description: "More labels, filled only when empty: label -> session_key|session_id|profile|platform|chat_id|thread_id"}
+  session_id_labels: {type: list, default: [hermes_session_id, origin_ref], description: "Without a session key label: the first of these labels that names a Hermes session id picks the session"}
+  parent_label: {type: str, default: "parent_agent", description: "Label naming the agent that started this one (paseo-mcp sets it; Paseo's own paseo.parent-agent-id counts too)"}
+  descendants: {type: str, default: "parent_idle", description: "parent_idle: an agent's descendant wakes the session only when blocked or when its parent no longer runs; always"}
+  restore_sessions: {type: bool, default: true, description: "Bring a gateway-local session the gateway let go back before injecting into it"}
+  wake_state_file: {type: str, default: "wake-state.json", description: "File in the plugin's data dir listing sessions that wait for a wake, for boards (empty: off)"}
   filter_labels: {type: dict, default: {origin: hermes}, description: "Only events of agents with all these labels"}
   event_types: {type: list, default: [agent.turn_ended, agent.permission_requested, agent.closed], description: "Event types that start a turn (agent.turn_started never does)"}
   turn_outcomes: {type: list, default: [finished, error, limit], description: "turn_ended outcomes that start a turn"}

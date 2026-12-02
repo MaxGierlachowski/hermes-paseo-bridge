@@ -1,6 +1,17 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.2.0
+
+Every end of a session's helpers wakes that session, and boards can tell the wake is on its way. Tested against Hermes v0.23.4.
+
+- **Routing by session id.** An agent without `hermes_session_key` but with `hermes_session_id` or `origin_ref` naming a Hermes session id (e.g. started before the plugin was installed) reaches that session. The gateway looks the id up when the batch is due: session authority (live and let-go local chats), session store, local session receipts. Unknown ids and free-text references go to the fallback. Setting `session_id_labels`.
+- **Descendants.** An agent with `parent_agent` (paseo-mcp 0.7) or Paseo's `paseo.parent-agent-id` wakes the session only when it is blocked (permission) or its parent no longer runs; while the parent runs, the parent orchestrates it. The parent's status comes from the event (`parent`), else from `paseo_get_agent` on the long-poll endpoint, else counts as not running. Settings `parent_label`, `descendants` (`parent_idle` | `always`).
+- **Quiet local chats wake up.** Hermes v0.23.4 refuses injections into a gateway-local conversation it let go (no viewer for 300 s, or not loaded after a gateway restart). The plugin brings it back on the gateway loop before injecting. Setting `restore_sessions`.
+- **`wake-state.json`** in the plugin's data dir: sessions whose agent update waits (`pending`) or was just injected (`injected_at`, kept 10 minutes), rewritten on change and every 30 s, emptied on unload. For boards that keep a chat in Doing until its follow-up turn runs. Setting `wake_state_file`.
+- `/paseo-bridge` counts sessions brought back.
+- e2e: upstream Hermes v0.23.4 by default; an agent labelled only with `origin_ref` reaches its session.
+
+## 0.1.0
 
 First release. Tested against Hermes v0.23.3 (`e2e/run-s5.sh`).
 

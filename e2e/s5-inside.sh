@@ -8,7 +8,7 @@ set -euo pipefail
 S5=/home/agentbox/s5
 export HERMES_HOME=/home/agentbox/hermes-home
 export MOCK_LLM_LOG=$S5/mock_llm.jsonl FAKE_PASEO_LOG=$S5/fake_paseo.jsonl
-HERMES_TAG=${HERMES_TAG:-v0.23.3}
+HERMES_TAG=${HERMES_TAG:-v0.23.4}
 SRC=/home/agentbox/hermes-agent
 fail=0
 pass() { echo "PASS  $*"; }
@@ -110,6 +110,18 @@ curl -sf -X POST 127.0.0.1:6768/_emit -d "{\"type\":\"agent.permission_requested
 sleep 3
 gw_start > /dev/null
 [ "$(drv wait-update --seq 5 --since "$t0" --wait 30 | jq .injected)" = true ] && pass "event emitted while down arrived via the saved cursor" || bad "restart (poll)"
+
+echo "== (h) an agent labelled only with origin_ref (no session key label)"
+t0=$(date +%s.%N); drv post --agent agent-s5-0002 --labels "{\"origin\":\"hermes\",\"origin_ref\":\"$SID\"}" --seq 6 > /dev/null
+[ "$(drv wait-update --seq 6 --since "$t0" --wait 25 | jq .injected)" = true ] && pass "origin_ref session id routed to its session" || bad "origin_ref routing"
+WAKE="$HERMES_HOME/plugin-data/hermes-paseo-bridge/wake-state.json"
+jq -e --arg sid "$SID" '.version == 1 and ([.sessions[] | select(.session_id == $sid and .injected_at != null)] | length) == 1' "$WAKE" > /dev/null \
+  && pass "wake-state.json lists the injected session" || bad "wake-state.json: $(cat "$WAKE" 2>/dev/null | head -c 300)"
+[ "$(stat -c %a "$WAKE")" = 600 ] && pass "wake-state.json is 0600" || bad "wake-state.json mode"
+t0=$(date +%s.%N); drv post --agent agent-s5-0003 --labels '{"origin":"hermes","origin_ref":"free-text-ref"}' --seq 7 > /dev/null
+sleep 6
+grep -q "session id free-text-ref: not a session of this Hermes profile" "$HERMES_HOME"/logs/agent.log \
+  && pass "free-text origin_ref goes to the fallback" || bad "free-text origin_ref"
 
 echo "== (g) signatures, duplicates, turn_started"
 "$PY" - <<PYEOF || fail=1

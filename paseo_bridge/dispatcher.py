@@ -21,20 +21,38 @@ from . import messages, signature
 from .config import FallbackSettings, Settings
 from .store import FALLBACK, INJECTED, PENDING, SKIPPED, Store, StoredEvent
 from .version import VERSION
+from .wake_state import WakeState
 
 log = logging.getLogger("hermes_paseo_bridge")
 
 FALLBACK_TARGET = "fallback"
 SESSION_PREFIX = "session:"
+# An agent with no session key label, but a label naming a Hermes session id: the key is looked up
+# when the batch is due (the gateway may not be live when the event arrives).
+SESSION_ID_PREFIX = "session-id:"
 RETRY_LATER_SECONDS = 10.0
+# Paseo's own parent label (agents its create_agent tool starts for another agent).
+PASEO_PARENT_LABEL = "paseo.parent-agent-id"
+# Parent states in which the parent agent itself handles its descendants' events.
+PARENT_BUSY = ("running", "initializing")
 
 # inject(session_key, text) -> (True, "") accepted | (False, reason) refused | (None, reason) try again later
 Injector = Callable[[str, str], "tuple[bool | None, str]"]
 # inject_home(platform, text) -> like Injector; (False, "no home channel ...") when the profile has none
 HomeInjector = Callable[[str, str], "tuple[bool | None, str]"]
+# resolve_session(session_id) -> (True, session_key) | (False, reason) unknown | (None, reason) try again later
+SessionResolver = Callable[[str], "tuple[bool | None, str]"]
+# parent_status(agent_id) -> the parent agent's status ("running", "idle", "closed" ...), or None when unknown
+ParentStatus = Callable[[str], "str | None"]
 
 # Event types that never start a turn, whatever event_types says.
 NEVER_DELIVERED = ("agent.turn_started",)
+
+
+def _session_id_of_key(key: str) -> str:
+    """The session id a gateway-local route key ends with (``agent:<ns>:local:dm:<id>``), else ""."""
+    head, sep, tail = key.rpartition(":local:dm:")
+    return tail if sep and head.startswith("agent:") else ""
 
 
 def event_key(event: dict, delivery_id: str, index: int) -> str:
@@ -50,6 +68,7 @@ class Batch:
     first_at: float = 0.0
     due_at: float = 0.0
     reason: str = ""
+    agents: set[str] = field(default_factory=set)
 
 
 class Fallback:
@@ -163,12 +182,18 @@ def _http_post(url: str, body: bytes, headers: dict, timeout: float) -> int:
 class Dispatcher:
     def __init__(self, settings: Settings, store: Store, inject: Injector, *, own_profile: str = "",
                  clock: Callable[[], float] = time.time, fallback: Fallback | None = None,
-                 inject_home: HomeInjector | None = None):
+                 inject_home: HomeInjector | None = None, resolve_session: SessionResolver | None = None,
+                 parent_status: ParentStatus | None = None, wake_state: WakeState | None = None,
+                 session_id_for: Callable[[str], str] | None = None):
         self.settings = settings
         self.store = store
         self.inject = inject
         self.own_profile = own_profile
         self.clock = clock
+        self.resolve_session = resolve_session
+        self.parent_status = parent_status
+        self.wake_state = wake_state or WakeState(None, clock=clock)
+        self.session_id_for = session_id_for or _session_id_of_key
         self.fallback = fallback or Fallback(settings.fallback, inject, self._render, inject_home=inject_home)
         self._batches: dict[str, Batch] = {}
         self._sent: dict[str, deque] = {}
@@ -197,13 +222,41 @@ class Dispatcher:
             for name, value in s.filter_labels.items():
                 if labels.get(name) != value:
                     return SKIPPED, "", f"label {name}={labels.get(name)!r} does not match {value!r}"
+            parent = self._parent_of(event)
+            if parent and s.descendants == "parent_idle" and kind != "agent.permission_requested":
+                status = self._parent_state(parent, event)
+                if status in PARENT_BUSY:
+                    return SKIPPED, "", f"parent agent {parent} is {status}; it handles this agent"
             key = labels.get(s.session_key_label)
             profile = labels.get(s.profile_label)
-        if not key:
-            return PENDING, FALLBACK_TARGET, f"agent has no {s.session_key_label} label"
         if profile and self.own_profile and profile != self.own_profile:
             return PENDING, FALLBACK_TARGET, f"agent belongs to Hermes profile {profile}, this is {self.own_profile}"
+        if not key and route is None:
+            sid = next((str(labels[n]) for n in s.session_id_labels if labels.get(n)), "")
+            if sid and self.resolve_session is not None:
+                return PENDING, SESSION_ID_PREFIX + sid, None
+        if not key:
+            return PENDING, FALLBACK_TARGET, f"agent has no {s.session_key_label} label"
         return PENDING, SESSION_PREFIX + key, None
+
+    def _parent_of(self, event: dict) -> str:
+        labels = event.get("labels") or {}
+        parent = labels.get(self.settings.parent_label) if self.settings.parent_label else None
+        return str(parent or labels.get(PASEO_PARENT_LABEL) or event.get("parentAgentId") or "")
+
+    def _parent_state(self, parent: str, event: dict) -> str | None:
+        """The parent's status: from the event (paseo-mcp adds ``parent``), else asked, else unknown."""
+        given = event.get("parent")
+        if isinstance(given, dict) and given.get("status"):
+            if given.get("id") in (None, "", parent) or str(parent).startswith(str(given.get("id"))):
+                return str(given["status"])
+        if self.parent_status is None:
+            return None
+        try:
+            return self.parent_status(parent)
+        except Exception:
+            log.debug("paseo-bridge: looking up parent agent %s failed", parent, exc_info=True)
+            return None
 
     # ------------------------------------------------------------------ intake
 
@@ -219,16 +272,16 @@ class Dispatcher:
             status, target, reason = self.classify(e)
             eid = event_key(e, delivery_id, i)
             rows.append((eid, str(e.get("agentId") or ""), target or "-", e, status, reason))
-            reasons[eid] = (status, target, reason)
+            reasons[eid] = (status, target, reason, str(e.get("agentId") or ""))
         duplicate, fresh = self.store.accept(delivery_id, rows, now=self.clock())
         if duplicate:
             log.info("paseo-bridge: delivery %s already received, ignored", delivery_id)
             return {"duplicate": True, "queued": 0}
         queued = 0
         for eid in fresh:
-            status, target, reason = reasons[eid]
+            status, target, reason, agent = reasons[eid]
             if status == PENDING:
-                self._enqueue(eid, target, reason or "")
+                self._enqueue(eid, target, reason or "", agent=agent)
                 queued += 1
             else:
                 log.debug("paseo-bridge: skipped %s: %s", eid, reason)
@@ -244,12 +297,12 @@ class Dispatcher:
             reason = ""
             if item.target == FALLBACK_TARGET:
                 reason = self.classify(item.event)[2] or "stored for fallback"
-            self._enqueue(item.event_id, item.target, reason, at=self.clock())
+            self._enqueue(item.event_id, item.target, reason, at=self.clock(), agent=item.agent_id)
         if items:
             log.info("paseo-bridge: restored %d pending event(s)", len(items))
         return len(items)
 
-    def _enqueue(self, event_id: str, target: str, reason: str, at: float | None = None) -> None:
+    def _enqueue(self, event_id: str, target: str, reason: str, at: float | None = None, agent: str = "") -> None:
         now = self.clock() if at is None else at
         window = self.settings.coalesce_seconds
         with self._cond:
@@ -258,6 +311,8 @@ class Dispatcher:
                 batch = self._batches[target] = Batch(target=target, first_at=now, reason=reason)
             if event_id not in batch.event_ids:
                 batch.event_ids.append(event_id)
+            if agent:
+                batch.agents.add(agent)
             batch.due_at = max(batch.due_at, min(now + window, batch.first_at + 4 * window))
             self._cond.notify_all()
 
@@ -290,15 +345,35 @@ class Dispatcher:
                 self.store.prune(self.settings.retention_hours * 3600, now=now)
             except Exception:
                 log.warning("paseo-bridge: pruning the store failed", exc_info=True)
+        self._publish_state()
         with self._cond:
             nxt = min((b.due_at for b in self._batches.values()), default=now + 60)
-        return max(0.0, nxt - self.clock())
+        return min(max(0.0, nxt - self.clock()), self.wake_state.due())
+
+    def _publish_state(self) -> None:
+        """Tell boards which sessions still wait: every session batch not yet handed to Hermes."""
+        with self._cond:
+            batches = [(b.target, len(b.event_ids), b.first_at, sorted(b.agents)) for b in self._batches.values()
+                       if b.target != FALLBACK_TARGET]
+        waiting = set()
+        for target, n, since, agents in batches:
+            waiting.add(target)
+            if target.startswith(SESSION_ID_PREFIX):
+                key, sid = "", target[len(SESSION_ID_PREFIX):]
+            else:
+                key = target[len(SESSION_PREFIX):]
+                sid = self._session_id(key)
+            self.wake_state.set_pending(target, session_key=key, session_id=sid, pending=n, since=since, agents=agents)
+        for target in self.wake_state.targets() - waiting:
+            self.wake_state.done(target)
+        self.wake_state.write()
 
     def _requeue(self, batch: Batch, at: float) -> None:
         with self._cond:
             existing = self._batches.get(batch.target)
             if existing:
                 existing.event_ids[:0] = [e for e in batch.event_ids if e not in existing.event_ids]
+                existing.agents |= batch.agents
                 existing.due_at = min(existing.due_at, at)
             else:
                 batch.due_at = at
@@ -315,7 +390,18 @@ class Dispatcher:
         if batch.target == FALLBACK_TARGET:
             self._to_fallback(batch, items, batch.reason or "no session to continue")
             return
-        key = self.store.resolve(batch.target[len(SESSION_PREFIX):])
+        if batch.target.startswith(SESSION_ID_PREFIX):
+            sid = self.store.resolve(batch.target[len(SESSION_ID_PREFIX):])
+            found, key = self._resolve(sid)
+            if found is None:
+                log.info("paseo-bridge: cannot look up session %s yet (%s); %d event(s) stay pending", sid, key, len(ids))
+                self._requeue(batch, now + RETRY_LATER_SECONDS)
+                return
+            if not found:
+                self._to_fallback(batch, items, f"session id {sid}: {key}")
+                return
+        else:
+            key = self.store.resolve(batch.target[len(SESSION_PREFIX):])
         wait = self._rate_wait(key, now)
         if wait > 0:
             log.info("paseo-bridge: session %s is over %d turns/min, %d event(s) wait %.0fs",
@@ -329,6 +415,12 @@ class Dispatcher:
         if ok:
             self._sent[key].append(now)
             self.store.mark(ids, INJECTED, f"session {key}", now=now)
+            sid = batch.target[len(SESSION_ID_PREFIX):] if batch.target.startswith(SESSION_ID_PREFIX) else ""
+            # One entry per session, whichever way its events came (session key or session id label).
+            self.wake_state.injected(SESSION_PREFIX + key, session_key=key, session_id=self._session_id(key) or sid,
+                                     agents=[i.agent_id for i in items])
+            if batch.target != SESSION_PREFIX + key:
+                self.wake_state.done(batch.target)
             log.info("paseo-bridge: %d event(s) of agent(s) %s injected into session %s",
                      len(ids), ", ".join(sorted({i.agent_id for i in items})), key)
             return
@@ -355,6 +447,19 @@ class Dispatcher:
         if ok and self.settings.fallback.mode == "session":
             self._sent.setdefault(FALLBACK_TARGET, deque()).append(now)
         self.store.mark([i.event_id for i in items], FALLBACK, f"{reason} -> {detail}", now=now)
+        self.wake_state.done(batch.target)
+
+    def _resolve(self, session_id: str) -> "tuple[bool | None, str]":
+        try:
+            return self.resolve_session(session_id) if self.resolve_session else (False, "no session lookup")
+        except Exception as exc:
+            return False, f"session lookup raised {exc!r}"
+
+    def _session_id(self, key: str) -> str:
+        try:
+            return self.session_id_for(key) or ""
+        except Exception:
+            return ""
 
     # ------------------------------------------------------------------ worker
 

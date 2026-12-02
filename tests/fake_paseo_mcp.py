@@ -19,6 +19,7 @@ class FakePaseoMcp:
         self.events: list[dict] = []
         self.sessions: set[str] = set()
         self.calls: list[dict] = []
+        self.agents: dict[str, dict] = {}  # paseo_get_agent answers
         self.cond = threading.Condition()
         fake = self
 
@@ -59,6 +60,8 @@ class FakePaseoMcp:
                     return self._send(202)
                 if msg.get("method") == "tools/call":
                     fake.calls.append(msg["params"])
+                    if msg["params"].get("name") == "paseo_get_agent":
+                        return self._answer(msg["id"], fake.get_agent(msg["params"]["arguments"]))
                     return self._answer(msg["id"], fake.wait(msg["params"]["arguments"]))
                 return self._send(200, {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "no"}})
 
@@ -118,6 +121,12 @@ class FakePaseoMcp:
             nxt = start + len(out)
             out = [e for e in out if not types or e["type"] in types]
             return self._ok({"events": out, "next_cursor": f"{self.epoch}:{nxt}", "gap": False, "more": False})
+
+    def get_agent(self, args: dict) -> dict:
+        agent = self.agents.get(args.get("agent_id"))
+        if agent is None:
+            return {"content": [{"type": "text", "text": f"Agent not found: {args.get('agent_id')}"}], "isError": True}
+        return self._ok(agent)
 
     @staticmethod
     def _ok(data: dict) -> dict:
