@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- **Fixed:** a non-interactive `hermes plugins install MaxGierlachowski/hermes-paseo-bridge --enable` was declined with "dependency install skipped". Hermes counts a `[dependency-groups]` table in `pyproject.toml` as packages to install, and asks for consent before installing them. The dev tools (pytest, ruff) are no longer declared there; CI and the README pass them with `uv run --with`. The plugin is standard library only, as before. The e2e job checks that Hermes sees no dependencies to install.
+
 ## 0.3.1
 
 - **Fixed:** `hermes plugins install MaxGierlachowski/hermes-paseo-bridge` refused the repository ("dangerous verdict"). Hermes' install scanner checks every file of the clone, and one line of the e2e script read the webhook secret back from `.env`, which it rates as critical (exfiltration). The e2e script now keeps the secret in a variable. The e2e job also runs Hermes' own install scanner on the repository and fails unless the verdict is `safe`.
