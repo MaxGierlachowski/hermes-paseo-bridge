@@ -18,8 +18,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv python install ${{ matrix.python }}
-      - run: uv run --python ${{ matrix.python }} --group dev ruff check .
-      - run: uv run --python ${{ matrix.python }} --group dev pytest
+      - run: uv run --python ${{ matrix.python }} --with "ruff>=0.8" ruff check .
+      - run: uv run --python ${{ matrix.python }} --with "pytest>=8.3" pytest
       - run: ./scripts/release-tarball.sh
 
   e2e-hermes:

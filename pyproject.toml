@@ -1,16 +1,14 @@
 [project]
 name = "hermes-paseo-bridge"
-version = "0.3.1"
+version = "0.3.2"
 description = "Hermes plugin: Paseo agent events continue the Hermes session that started the agent"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Max Gierlachowski" }]
 requires-python = ">=3.11"
-# Runs inside Hermes and uses only the standard library.
+# Runs inside Hermes and uses only the standard library. No dependency groups either: Hermes would treat
+# them as packages to install and ask for consent on `hermes plugins install`. Dev tools: see README.
 dependencies = []
-
-[dependency-groups]
-dev = ["pytest>=8.3", "ruff>=0.8"]
 
 [tool.uv]
 package = false

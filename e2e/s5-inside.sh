@@ -42,6 +42,12 @@ for f in r.findings:
         print("  ", f.severity, f.category, f.file, f.match[:80])
 sys.exit(0 if r.verdict == "safe" else 1)
 PYEOF
+"$PY" - <<PYEOF && pass "no dependency consent (stdlib only)" || bad "hermes plugins install would ask for Python dependency consent"
+import sys
+from pathlib import Path
+from pm.plugin_declarations import read_python_declaration
+sys.exit(1 if read_python_declaration(Path("$S5/repo")).installs_packages else 0)
+PYEOF
 
 echo "== configure (mock model, fake paseo MCP, bridge settings + secrets in .env)"
 TOKEN=$(python3 -c "import secrets;print(secrets.token_urlsafe(24))")

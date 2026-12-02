@@ -296,8 +296,8 @@ Remove the paseo-mcp webhook or token too. `plugin-data/hermes-paseo-bridge/` ca
 ## Development
 
 ```sh
-uv run --group dev pytest                 # unit tests with a fake paseo-mcp, no Hermes needed
-uv run --group dev ruff check .
+uv run --with "pytest>=8.3" pytest                 # unit tests with a fake paseo-mcp, no Hermes needed
+uv run --with "ruff>=0.8" ruff check .
 e2e/run-s5.sh                             # Docker: real Hermes v0.23.4 + this plugin, no LLM
 ./scripts/release-tarball.sh              # dist/hermes-paseo-bridge-<version>.tar.gz + .sha256
 ```

@@ -1,5 +1,5 @@
 name: hermes-paseo-bridge
-version: 0.3.1
+version: 0.3.2
 manifest_version: 2
 api_version: 1
 description: Paseo agent events continue the Hermes session that started the agent, in every profile, without setup
