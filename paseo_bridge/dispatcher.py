@@ -45,6 +45,10 @@ SessionResolver = Callable[[str], "tuple[bool | None, str]"]
 # agent_info(agent_id) -> {"status": "running" | "idle" | "closed" ..., "labels": {...}} of another agent (a
 # parent), or None when unknown
 AgentInfo = Callable[[str], "dict | None"]
+# place(labels, session_key, profile) -> (profile, session_key, note): which profile's session takes an
+# agent's events (a one-shot chat that is over hands them to the session that started it). The same
+# answer in every profile's bridge, so exactly one of them delivers.
+Placer = Callable[[dict, str, str], "tuple[str, str, str]"]
 # How far up an agent's ancestry the bridge looks for the labels it routes by.
 MAX_ANCESTRY = 5
 
@@ -187,7 +191,8 @@ class Dispatcher:
                  clock: Callable[[], float] = time.time, fallback: Fallback | None = None,
                  inject_home: HomeInjector | None = None, resolve_session: SessionResolver | None = None,
                  agent_info: AgentInfo | None = None, wake_state: WakeState | None = None,
-                 session_id_for: Callable[[str], str] | None = None):
+                 session_id_for: Callable[[str], str] | None = None, place: Placer | None = None,
+                 peer_live: Callable[[str], bool] | None = None, root: bool = True):
         self.settings = settings
         self.store = store
         self.inject = inject
@@ -197,6 +202,11 @@ class Dispatcher:
         self.agent_info = agent_info
         self.wake_state = wake_state or WakeState(None, clock=clock)
         self.session_id_for = session_id_for or _session_id_of_key
+        # Several profiles: ``place`` decides the profile, ``peer_live(profile)`` says whether that
+        # profile's bridge runs; the root (default) profile's bridge reports the events nobody takes.
+        self.place = place
+        self.peer_live = peer_live
+        self.root = root
         self.fallback = fallback or Fallback(settings.fallback, inject, self._render, inject_home=inject_home)
         self._batches: dict[str, Batch] = {}
         self._sent: dict[str, deque] = {}
@@ -240,8 +250,17 @@ class Dispatcher:
                     return SKIPPED, "", f"parent agent {parent} is {status}; it handles this agent"
             key = labels.get(s.session_key_label)
             profile = labels.get(s.profile_label)
+        if self.place is not None and route is None:
+            profile, key, _note = self.place(labels, key or "", profile or "")
         if profile and self.own_profile and profile != self.own_profile:
-            return PENDING, FALLBACK_TARGET, f"agent belongs to Hermes profile {profile}, this is {self.own_profile}"
+            if self.peer_live is None:
+                return PENDING, FALLBACK_TARGET, f"agent belongs to Hermes profile {profile}, this is {self.own_profile}"
+            if self.peer_live(profile):
+                return SKIPPED, "", f"profile {profile} takes it (its bridge is active)"
+            if self.root:
+                return PENDING, FALLBACK_TARGET, (f"agent belongs to Hermes profile {profile}, which has no active "
+                                                  f"hermes-paseo-bridge (install it: hermes -p {profile} plugins install ...)")
+            return SKIPPED, "", f"profile {profile} has no active bridge; the default profile's bridge logs it"
         if not key and route is None:
             sid = next((str(labels[n]) for n in s.session_id_labels if labels.get(n)), "")
             if sid and self.resolve_session is not None:
@@ -378,9 +397,10 @@ class Dispatcher:
 
     # ------------------------------------------------------------------ delivery
 
-    def _render(self, events: list[dict], note: str = "") -> str:
+    def _render(self, events: list[dict], note: str = "", target: str = "") -> str:
         return messages.render(events, preview_chars=self.settings.preview_chars,
-                               instructions=self.settings.instructions, note=note)
+                               instructions=self.settings.instructions, note=note, target=target,
+                               label_prefix=self.settings.label_prefix)
 
     def _rate_wait(self, key: str, now: float) -> float:
         sent = self._sent.setdefault(key, deque())
@@ -469,7 +489,7 @@ class Dispatcher:
             self._requeue(batch, now + wait)
             return
         try:
-            ok, why = self.inject(key, self._render([i.event for i in items]))
+            ok, why = self.inject(key, self._render([i.event for i in items], target=key))
         except Exception as exc:
             ok, why = False, f"inject raised {exc!r}"
         if ok:

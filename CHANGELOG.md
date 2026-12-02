@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0
+
+Every Hermes profile, nothing to configure. Decision record: [docs/adr/0001](docs/adr/0001-every-profile-zero-config.md).
+
+- **Discovery of paseo-mcp.** Without `paseo_mcp_url` and a token, the bridge reads paseo-mcp's local
+  discovery file (`$PASEO_HOME/paseo-mcp.local.json`, paseo-mcp 0.8+): its loopback URL and a generated
+  `read` token. It reads the file again whenever the endpoint refuses the token or cannot be reached,
+  so rotation and a new port need nothing. Only loopback URLs are used. Setting `paseo_mcp_discovery`
+  (`auto`, a path, `off`). `/paseo-bridge` says where the endpoint came from.
+- **Every profile in one gateway.** Hermes runs one gateway for all profiles and loads the plugin once
+  per profile. Every instance now decides the same way which one takes an event, and the others skip
+  it, so no event is handled twice and none ends in the log just because it is another profile's:
+  - a session's own profile takes it;
+  - an agent known only by a session id goes to the profile whose `state.db` has the id;
+  - a profile without an active bridge is reported once, by the default profile's bridge.
+- **One-shot chats report to the session that ran them.** A `terminal` call that runs
+  `hermes -p <name> chat -q …` is noted (`handoffs.json`, prompt as a hash, 24 h). Agents that chat
+  starts get `hermes_parent_session_key`, `hermes_parent_session_id` and `hermes_parent_profile`. Once
+  the chat is over, their updates go to the session that ran it, with a line naming the chat; while it
+  runs, the chat itself takes them. Settings `handoff_tools`, `ended_sessions`.
+- **Defaults for no setup:** long-poll through discovery, `fallback: log` (was `home`), and
+  `listen_port: -1`, which means 8645 in the default profile and a stable port in 8646–8745 in a named
+  one, so receivers of several profiles never collide.
+- The bridge captures its profile's home when it loads. Its threads run in the gateway's root scope
+  when it serves several profiles.
+- A missing `allow_gateway_injection` is logged at load, with the command that grants it, and shown by
+  `/paseo-bridge`.
+- Docs: "Install in 1 minute", "Several profiles", the security of discovery, and ADR 0001.
+
 ## 0.2.3
 
 - **Fixed:** archiving agents whose result the session had already read still woke the session ("the agent was closed"): reading an agent clears paseo-mcp's attention reason, which 0.2.1 relied on. Whether an agent was between turns when it closed now comes from the bridge's own history first: the long-poll also asks for `agent.turn_started` (stored, never delivered), and a close whose last known event is a turn end is skipped. Without history the attention reason decides, as before. A close during a turn or while a permission waits still wakes the session.

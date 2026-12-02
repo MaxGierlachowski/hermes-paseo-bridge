@@ -21,6 +21,10 @@ class SessionRef:
     platform: str = ""
     chat_id: str = ""
     thread_id: str = ""
+    # The session that started this one when it is a one-shot chat of another profile (terminal tool)
+    parent_session_key: str = ""
+    parent_session_id: str = ""
+    parent_profile: str = ""
 
     def value(self, name: str) -> str:
         return str(getattr(self, name, "") or "")
@@ -47,6 +51,9 @@ def bridge_labels(existing: Any, session: SessionRef, settings: Settings) -> dic
         f"{p}profile": session.profile,
         f"{p}session_id": session.session_id,
         f"{p}platform": session.platform,
+        f"{p}parent_session_key": session.parent_session_key,
+        f"{p}parent_session_id": session.parent_session_id,
+        f"{p}parent_profile": session.parent_profile,
     }
     for name, value in own.items():
         if value:

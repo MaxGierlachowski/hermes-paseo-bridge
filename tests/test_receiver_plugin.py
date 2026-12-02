@@ -257,7 +257,8 @@ class PluginTest(unittest.TestCase):
             self.assertTrue(b.listener_state.startswith("listening on http://127.0.0.1:"))
             b.stop()
         ctx2 = FakeCtx()
-        b2 = plugin.Bridge(ctx2, helpers.settings(listen_port=0, secret_env="HPB_UNSET_SECRET"), Store(":memory:"))
+        b2 = plugin.Bridge(ctx2, helpers.settings(listen_port=0, secret_env="HPB_UNSET_SECRET", paseo_mcp_discovery="off"),
+                           Store(":memory:"))
         with self.assertLogs("hermes_paseo_bridge", "ERROR"):
             b2.start()
             time.sleep(0.3)

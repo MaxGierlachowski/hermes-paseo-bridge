@@ -12,7 +12,7 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import signature
-from .config import Settings
+from .config import Settings, receiver_port
 from .dispatcher import Dispatcher
 from .version import VERSION
 
@@ -98,8 +98,9 @@ def make_handler(settings: Settings, dispatcher: Dispatcher, secret: Callable[[]
 
 class Receiver:
     def __init__(self, settings: Settings, dispatcher: Dispatcher, secret: Callable[[], str],
-                 status: Callable[[], dict]):
+                 status: Callable[[], dict], profile: str = ""):
         self.settings = settings
+        self.port = receiver_port(settings.listen_port, profile)
         self._handler = make_handler(settings, dispatcher, secret, status)
         self._server: _Server | None = None
         self._thread: threading.Thread | None = None
@@ -110,7 +111,7 @@ class Receiver:
 
     def start(self) -> None:
         """Bind and serve in a daemon thread. Raises OSError when the port is taken."""
-        self._server = _Server((self.settings.listen_host, self.settings.listen_port), self._handler)
+        self._server = _Server((self.settings.listen_host, self.port), self._handler)
         self._thread = threading.Thread(target=self._server.serve_forever, name="paseo-bridge-http", daemon=True)
         self._thread.start()
         host, port = self.address

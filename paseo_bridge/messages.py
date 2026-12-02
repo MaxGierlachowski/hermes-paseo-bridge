@@ -62,8 +62,10 @@ def _generic_line(event: dict) -> list[str]:
     return [f"- {_name(event)}: {event.get('type')}."]
 
 
-def render(events: Iterable[dict], *, preview_chars: int, instructions: str, note: str = "") -> str:
-    """One message for all events of a batch, grouped per agent in arrival order."""
+def render(events: Iterable[dict], *, preview_chars: int, instructions: str, note: str = "", target: str = "",
+           label_prefix: str = "hermes_") -> str:
+    """One message for all events of a batch, grouped per agent in arrival order. ``target``: the session
+    key the message goes to (names the one-shot chat an agent came from when that is not this session)."""
     per_agent: "OrderedDict[str, list[dict]]" = OrderedDict()
     for e in events:
         per_agent.setdefault(str(e.get("agentId")), []).append(e)
@@ -92,6 +94,12 @@ def render(events: Iterable[dict], *, preview_chars: int, instructions: str, not
                 out.extend(_generic_line(e))
         if len(turns) > 1:
             out.append(f"  ({len(turns)} turns ended since the last notice; the newest is shown.)")
+        labels = agent_events[-1].get("labels") or {}
+        if target and labels.get(f"{label_prefix}parent_session_key") == target:
+            via = labels.get(f"{label_prefix}profile") or "another profile"
+            sid = labels.get(f"{label_prefix}session_id") or ""
+            out.append(f"  Started by the one-shot chat of profile {via} that this session ran"
+                       f"{f' (session {sid})' if sid else ''}; that chat has ended.")
         cwd = agent_events[-1].get("cwd")
         if cwd:
             out.append(f"  Working directory: {cwd}")
