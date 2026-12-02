@@ -42,8 +42,11 @@ Injector = Callable[[str, str], "tuple[bool | None, str]"]
 HomeInjector = Callable[[str, str], "tuple[bool | None, str]"]
 # resolve_session(session_id) -> (True, session_key) | (False, reason) unknown | (None, reason) try again later
 SessionResolver = Callable[[str], "tuple[bool | None, str]"]
-# parent_status(agent_id) -> the parent agent's status ("running", "idle", "closed" ...), or None when unknown
-ParentStatus = Callable[[str], "str | None"]
+# agent_info(agent_id) -> {"status": "running" | "idle" | "closed" ..., "labels": {...}} of another agent (a
+# parent), or None when unknown
+AgentInfo = Callable[[str], "dict | None"]
+# How far up an agent's ancestry the bridge looks for the labels it routes by.
+MAX_ANCESTRY = 5
 
 # Event types that never start a turn, whatever event_types says.
 NEVER_DELIVERED = ("agent.turn_started",)
@@ -183,7 +186,7 @@ class Dispatcher:
     def __init__(self, settings: Settings, store: Store, inject: Injector, *, own_profile: str = "",
                  clock: Callable[[], float] = time.time, fallback: Fallback | None = None,
                  inject_home: HomeInjector | None = None, resolve_session: SessionResolver | None = None,
-                 parent_status: ParentStatus | None = None, wake_state: WakeState | None = None,
+                 agent_info: AgentInfo | None = None, wake_state: WakeState | None = None,
                  session_id_for: Callable[[str], str] | None = None):
         self.settings = settings
         self.store = store
@@ -191,7 +194,7 @@ class Dispatcher:
         self.own_profile = own_profile
         self.clock = clock
         self.resolve_session = resolve_session
-        self.parent_status = parent_status
+        self.agent_info = agent_info
         self.wake_state = wake_state or WakeState(None, clock=clock)
         self.session_id_for = session_id_for or _session_id_of_key
         self.fallback = fallback or Fallback(settings.fallback, inject, self._render, inject_home=inject_home)
@@ -219,10 +222,14 @@ class Dispatcher:
             # A Hermes session steered this agent (paseo_send_message): it waits for the answer.
             key, profile = route
         else:
+            parent = self._parent_of(event)
+            if parent and self._lacks_routing(labels):
+                # Started by another agent without our labels (e.g. through Paseo's own create_agent):
+                # it belongs where its nearest labelled ancestor belongs.
+                labels = self._with_ancestry(labels, parent)
             for name, value in s.filter_labels.items():
                 if labels.get(name) != value:
                     return SKIPPED, "", f"label {name}={labels.get(name)!r} does not match {value!r}"
-            parent = self._parent_of(event)
             if parent and s.descendants == "parent_idle" and kind != "agent.permission_requested":
                 status = self._parent_state(parent, event)
                 if status in PARENT_BUSY:
@@ -240,9 +247,53 @@ class Dispatcher:
         return PENDING, SESSION_PREFIX + key, None
 
     def _parent_of(self, event: dict) -> str:
-        labels = event.get("labels") or {}
+        return self._parent_in(event.get("labels") or {}) or str(event.get("parentAgentId") or "")
+
+    def _parent_in(self, labels: dict) -> str:
         parent = labels.get(self.settings.parent_label) if self.settings.parent_label else None
-        return str(parent or labels.get(PASEO_PARENT_LABEL) or event.get("parentAgentId") or "")
+        return str(parent or labels.get(PASEO_PARENT_LABEL) or "")
+
+    def _info(self, agent_id: str) -> dict | None:
+        if self.agent_info is None:
+            return None
+        try:
+            info = self.agent_info(agent_id)
+        except Exception:
+            log.debug("paseo-bridge: looking up agent %s failed", agent_id, exc_info=True)
+            return None
+        return info if isinstance(info, dict) else None
+
+    def _routing_labels(self) -> set[str]:
+        s = self.settings
+        return {*s.filter_labels, s.session_key_label, s.profile_label, *s.session_id_labels}
+
+    def _lacks_routing(self, labels: dict) -> bool:
+        s = self.settings
+        if any(labels.get(k) != v for k, v in s.filter_labels.items()):
+            return True
+        return not labels.get(s.session_key_label) and not any(labels.get(n) for n in s.session_id_labels)
+
+    def _with_ancestry(self, labels: dict, parent: str) -> dict:
+        """``labels`` plus the routing labels it lacks, from the nearest ancestors that have them."""
+        out = dict(labels)
+        wanted = self._routing_labels()
+        seen: set[str] = set()
+        current = parent
+        for _ in range(MAX_ANCESTRY):
+            if not current or current in seen:
+                break
+            seen.add(current)
+            info = self._info(current)
+            if info is None:
+                break
+            theirs = info.get("labels") or {}
+            for name in wanted:
+                if theirs.get(name) and not out.get(name):
+                    out[name] = str(theirs[name])
+            if not self._lacks_routing(out):
+                break
+            current = self._parent_in(theirs)
+        return out
 
     def _parent_state(self, parent: str, event: dict) -> str | None:
         """The parent's status: from the event (paseo-mcp adds ``parent``), else asked, else unknown."""
@@ -250,13 +301,8 @@ class Dispatcher:
         if isinstance(given, dict) and given.get("status"):
             if given.get("id") in (None, "", parent) or str(parent).startswith(str(given.get("id"))):
                 return str(given["status"])
-        if self.parent_status is None:
-            return None
-        try:
-            return self.parent_status(parent)
-        except Exception:
-            log.debug("paseo-bridge: looking up parent agent %s failed", parent, exc_info=True)
-            return None
+        info = self._info(parent)
+        return str(info.get("status") or "") or None if info else None
 
     # ------------------------------------------------------------------ intake
 

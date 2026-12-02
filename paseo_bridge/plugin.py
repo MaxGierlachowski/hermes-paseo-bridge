@@ -64,11 +64,11 @@ class Bridge:
         self.wake_state = wake_state or WakeState(None, profile=self.profile)
         self.dispatcher = Dispatcher(settings, store, self.inject, own_profile=self.profile,
                                      inject_home=self.inject_home, resolve_session=self.resolve_session,
-                                     parent_status=self.parent_status, wake_state=self.wake_state,
+                                     agent_info=self.agent_info, wake_state=self.wake_state,
                                      session_id_for=self.session_id_for)
         self._lookup_client: McpHttpClient | None = None
         self._lookup_lock = threading.Lock()
-        self._parent_cache: dict[str, tuple[float, str | None]] = {}
+        self._agent_cache: dict[str, tuple[float, dict | None]] = {}
         self.restored = 0
         self.receiver = Receiver(settings, self.dispatcher, self.secret, self.status_counts)
         self.poller: Poller | None = None
@@ -248,13 +248,14 @@ class Bridge:
 
     # ------------------------------------------------------------------ parent agents
 
-    def parent_status(self, agent_id: str) -> str | None:
-        """Status of a parent agent, asked from paseo-mcp's HTTP endpoint (the long-poll one), cached
-        a few seconds. None when there is no endpoint or it cannot tell."""
+    def agent_info(self, agent_id: str) -> dict | None:
+        """Status and labels of another agent (a parent), asked from paseo-mcp's HTTP endpoint (the
+        long-poll one), cached a few seconds. None when there is no endpoint or it cannot tell; a
+        deleted agent counts as closed."""
         if not self.settings.paseo_mcp_url or not self.poll_token():
             return None
         now = time.time()
-        hit = self._parent_cache.get(agent_id)
+        hit = self._agent_cache.get(agent_id)
         if hit and now - hit[0] < PARENT_CACHE_SECONDS:
             return hit[1]
         with self._lookup_lock:
@@ -262,12 +263,13 @@ class Bridge:
                 self._lookup_client = McpHttpClient(self.settings.paseo_mcp_url, self.poll_token())
             try:
                 agent = self._lookup_client.call_tool("paseo_get_agent", {"agent_id": agent_id}, timeout=10)
-                status = str(agent.get("status") or "") or None if isinstance(agent, dict) else None
+                info = ({"status": str(agent.get("status") or "") or None, "labels": dict(agent.get("labels") or {})}
+                        if isinstance(agent, dict) else None)
             except Exception as exc:
                 self._lookup_client.session_id = None
-                status = "closed" if "not found" in str(exc).lower() else None
-        self._parent_cache[agent_id] = (now, status)
-        return status
+                info = {"status": "closed", "labels": {}} if "not found" in str(exc).lower() else None
+        self._agent_cache[agent_id] = (now, info)
+        return info
 
     def inject(self, key: str, text: str) -> "tuple[bool | None, str]":
         if not self.host_ready():

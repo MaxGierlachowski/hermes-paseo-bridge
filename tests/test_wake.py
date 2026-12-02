@@ -42,7 +42,10 @@ class Base(unittest.TestCase):
             return resolve(sid) if resolve else (True, f"agent:main:local:dm:{sid}")
 
         self.d = Dispatcher(self.s, self.store, self.inject, own_profile="default", clock=self.clock,
-                            resolve_session=resolver, parent_status=parent, wake_state=self.wake)
+                            resolve_session=resolver, wake_state=self.wake,
+                            agent_info=(lambda a: None if (st := parent(a)) is None else {"status": st, "labels": {}})
+                            if parent else (lambda a: self.infos.get(a)))
+        self.infos = {}
         return self.d
 
     def run_until_idle(self, seconds=30):
@@ -164,6 +167,31 @@ class ParentRuleTest(Base):
         d.submit("d1", delivery(event(1, agent="c", labels=only({"origin_ref": LOCAL_ID,
                                                                   "paseo.parent-agent-id": "p"}))))
         self.assertEqual(self.store.status_of("evt:ep1:1")[0], SKIPPED)
+
+    def test_unlabelled_descendant_routes_by_its_ancestors_labels(self):
+        """Started through Paseo's own create_agent: only paseo.parent-agent-id, no origin, no session."""
+        d = self.make(coalesce_seconds=0)
+        self.infos = {
+            "mid": {"status": "idle", "labels": {"paseo.parent-agent-id": "top"}},
+            "top": {"status": "idle", "labels": {"origin": "hermes", "origin_ref": LOCAL_ID}},
+        }
+        d.submit("d1", delivery(event(1, agent="leaf", labels={"paseo.parent-agent-id": "mid"})))
+        self.run_until_idle(3)
+        self.assertEqual([k for k, _ in self.inject.calls], [LOCAL_KEY])
+
+    def test_unlabelled_descendant_of_a_running_parent_is_left_to_it(self):
+        d = self.make(coalesce_seconds=0)
+        self.infos = {"top": {"status": "running", "labels": {"origin": "hermes", "origin_ref": LOCAL_ID}}}
+        d.submit("d1", delivery(event(1, agent="leaf", labels={"paseo.parent-agent-id": "top"})))
+        self.assertEqual(self.store.status_of("evt:ep1:1")[0], SKIPPED)
+
+    def test_unlabelled_agent_of_a_foreign_ancestor_is_skipped(self):
+        d = self.make(coalesce_seconds=0)
+        self.infos = {"top": {"status": "idle", "labels": {"origin": "someone-else"}}}
+        d.submit("d1", delivery(event(1, agent="leaf", labels={"paseo.parent-agent-id": "top"})))
+        status, reason = self.store.status_of("evt:ep1:1")
+        self.assertEqual(status, SKIPPED)
+        self.assertIn("label origin", reason)
 
     def test_descendants_always(self):
         d = self.make(parent=lambda a: "running", descendants="always", coalesce_seconds=0)
@@ -385,7 +413,7 @@ class GatewayLookupTest(unittest.TestCase):
 
 
 class ParentLookupTest(unittest.TestCase):
-    def test_parent_status_from_paseo_mcp(self):
+    def test_agent_info_from_paseo_mcp(self):
         from fake_paseo_mcp import FakePaseoMcp
         fake = FakePaseoMcp("tok-1234567890")
         self.addCleanup(fake.close)
@@ -395,18 +423,18 @@ class ParentLookupTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {"HERMES_PASEO_BRIDGE_PASEO_MCP_TOKEN": "tok-1234567890"}):
             b = plugin.Bridge(ctx, settings, Store(":memory:"))
             self.addCleanup(b.store.close)
-            self.assertEqual(b.parent_status("parent-1"), "running")
+            self.assertEqual(b.agent_info("parent-1"), {"status": "running", "labels": {}})
             fake.agents["parent-1"]["status"] = "idle"
-            self.assertEqual(b.parent_status("parent-1"), "running")  # cached a few seconds
-            b._parent_cache.clear()
-            self.assertEqual(b.parent_status("parent-1"), "idle")
-            self.assertEqual(b.parent_status("gone"), "closed")
+            self.assertEqual(b.agent_info("parent-1")["status"], "running")  # cached a few seconds
+            b._agent_cache.clear()
+            self.assertEqual(b.agent_info("parent-1")["status"], "idle")
+            self.assertEqual(b.agent_info("gone")["status"], "closed")
 
     def test_no_endpoint_means_unknown(self):
         b = plugin.Bridge(types.SimpleNamespace(profile_name="default", _manager=None), helpers.settings(),
                           Store(":memory:"))
         self.addCleanup(b.store.close)
-        self.assertIsNone(b.parent_status("p"))
+        self.assertIsNone(b.agent_info("p"))
 
 
 if __name__ == "__main__":
