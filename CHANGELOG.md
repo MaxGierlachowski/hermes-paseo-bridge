@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- **Fixed:** `hermes plugins install MaxGierlachowski/hermes-paseo-bridge` refused the repository ("dangerous verdict"). Hermes' install scanner checks every file of the clone, and one line of the e2e script read the webhook secret back from `.env`, which it rates as critical (exfiltration). The e2e script now keeps the secret in a variable. The e2e job also runs Hermes' own install scanner on the repository and fails unless the verdict is `safe`.
+
 ## 0.3.0
 
 Every Hermes profile, nothing to configure. Decision record: [docs/adr/0001](docs/adr/0001-every-profile-zero-config.md).
