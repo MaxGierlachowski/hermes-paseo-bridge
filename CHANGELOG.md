@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- **Fixed:** every Hermes process that loads the plugin wrote `wake-state.json`, not only the gateway: a CLI command (`hermes plugins enable`, a terminal `hermes chat -q` run) replaced the gateway's file with its own empty one and, on exit, emptied it. Only a process that hosts sessions (a live gateway or TUI host) writes or clears the file now (seen in the live probe of 0.2.1).
+
 ## 0.2.1
 
 - **Fixed:** closing an agent whose turn had already ended (a clean-up job archiving finished agents, Paseo reaping an idle one) woke its session with "the agent was closed", long after its result was handled. `agent.closed` with `attentionReason` `finished`/`error` is now skipped; a close during a turn or while a permission waits still wakes the session. Setting `closed_after_turn` (default `false`) restores the old behaviour.

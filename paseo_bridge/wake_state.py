@@ -41,8 +41,12 @@ SCHEMA_VERSION = 1
 
 class WakeState:
     def __init__(self, path: Path | str | None, *, profile: str = "", hold_seconds: float = 600.0,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, active: Callable[[], bool] = lambda: True):
         self.path = Path(path) if path else None
+        # Only the process that hosts sessions (the gateway, a TUI host) owns the file: every other Hermes
+        # process that loads the plugin (a CLI chat, `hermes plugins ...`) leaves it alone.
+        self.active = active
+        self._wrote = False
         self.profile = profile
         self.hold_seconds = hold_seconds
         self.clock = clock
@@ -112,6 +116,11 @@ class WakeState:
     def write(self, force: bool = False) -> bool:
         if self.path is None or (not force and self.due() > 0):
             return False
+        try:
+            if not self.active():
+                return False
+        except Exception:
+            return False
         data = self.snapshot()
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -131,12 +140,15 @@ class WakeState:
         with self._lock:
             self._dirty = False
         self._last_write = self.clock()
+        self._wrote = True
         return True
 
     def clear(self) -> None:
-        """On unload: an empty file says nothing waits here any more (a stale one would expire anyway)."""
+        """On unload: an empty file says nothing waits here any more (a stale one would expire anyway).
+        Only by the process that wrote it."""
         with self._lock:
             self._entries.clear()
             self._dirty = True
-        self.write(force=True)
+        if self._wrote:
+            self.write(force=True)
 
