@@ -141,6 +141,21 @@ class Store:
                 [(status, reason, t, i) for i in ids],
             )
 
+    def last_event_type(self, agent_id: str) -> str | None:
+        """Type of the newest stored event of an agent (any status), or None."""
+        if not agent_id:
+            return None
+        with self._lock:
+            r = self._db.execute(
+                "SELECT payload FROM events WHERE agent_id=? ORDER BY received_at DESC, rowid DESC LIMIT 1", (agent_id,),
+            ).fetchone()
+        if not r:
+            return None
+        try:
+            return str(json.loads(r[0]).get("type") or "") or None
+        except ValueError:
+            return None
+
     def status_of(self, event_id: str) -> tuple[str, str | None] | None:
         with self._lock:
             r = self._db.execute("SELECT status, reason FROM events WHERE event_id=?", (event_id,)).fetchone()

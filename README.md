@@ -180,7 +180,7 @@ All under `plugins.entries.hermes-paseo-bridge.settings`:
 | `filter_labels` | `{origin: hermes}` | Only events of agents with all of these labels (steered agents always pass). |
 | `event_types` | `agent.turn_ended`, `agent.permission_requested`, `agent.closed` | Event types that become a turn. `agent.turn_started` never does. |
 | `turn_outcomes` | `finished`, `error`, `limit` | Which `turn_ended` outcomes count (`canceled` is off). |
-| `closed_after_turn` | `false` | `agent.closed` of an agent whose turn had already ended (its `attentionReason` is `finished` or `error`: a clean-up, a reaped idle agent) is skipped; its end was reported when it happened. `true`: every close starts a turn. A close during a turn or while waiting for a permission always does. |
+| `closed_after_turn` | `false` | `agent.closed` of an agent whose turn had already ended (a clean-up archiving it, a reaped idle agent) is skipped; its end was reported when it happened. "Ended" means: the last event the bridge stored for the agent is a turn end (the long-poll also fetches `agent.turn_started` for this, never delivered), or, without history, paseo-mcp's `attentionReason` is `finished`/`error`. `true`: every close starts a turn. A close during a turn or while waiting for a permission always does. |
 | `coalesce_seconds` | `5` | Wait this long after an event for more of the same session (at most 4 windows). |
 | `max_turns_per_minute` | `6` | Per session. More events wait and are merged into the next turn. |
 | `preview_chars` | `600` | Characters of the agent's last message in the turn (paseo-mcp sends a preview when its `events.previewChars` > 0). |

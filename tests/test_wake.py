@@ -146,6 +146,23 @@ class ClosedAfterTurnTest(Base):
         self.assertEqual(self.store.status_of("evt:ep1:1")[0], PENDING)
         self.assertEqual(self.store.status_of("evt:ep1:2")[0], PENDING)
 
+    def test_history_decides_over_a_cleared_attention_reason(self):
+        """Reading an agent clears attentionReason; the stored turn end still says it had finished."""
+        d = self.make(coalesce_seconds=0)
+        lab = only({"origin_ref": LOCAL_ID})
+        d.submit("d1", delivery(event(1, labels=lab)))
+        self.run_until_idle(2)
+        d.submit("d2", delivery(event(2, type_="agent.closed", labels=lab, attentionReason=None, requiresAttention=False)))
+        self.assertEqual(self.store.status_of("evt:ep1:2")[0], SKIPPED)
+
+    def test_close_after_a_turn_start_wakes(self):
+        d = self.make(coalesce_seconds=0, event_types=("agent.turn_ended", "agent.permission_requested", "agent.closed"))
+        lab = only({"origin_ref": LOCAL_ID})
+        d.submit("d1", delivery(event(1, labels=lab), event(2, type_="agent.turn_started", labels=lab)))
+        d.submit("d2", delivery(event(3, type_="agent.closed", labels=lab, attentionReason="finished")))
+        self.assertEqual(self.store.status_of("evt:ep1:2")[0], SKIPPED)  # turn_started is never delivered
+        self.assertEqual(self.store.status_of("evt:ep1:3")[0], PENDING)
+
     def test_closed_after_turn_on(self):
         d = self.make(closed_after_turn=True, coalesce_seconds=0)
         d.submit("d1", delivery(event(1, type_="agent.closed", labels=only({"origin_ref": LOCAL_ID}),
