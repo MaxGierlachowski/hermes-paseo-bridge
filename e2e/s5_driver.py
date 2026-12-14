@@ -1,6 +1,6 @@
-"""S5 driver: talks to a running ``hermes gateway run`` the way hermes-ui does, and plays paseo-mcp.
+"""S5 driver: talks to a running ``hermes gateway run`` the way agentbox-ui does, and plays paseo-mcp.
 
-Gateway access (as hermes-ui's src/hermes-ws.mjs): ``$HERMES_HOME/gateway.sock`` -> ``identify`` +
+Gateway access (as agentbox-ui's server/src/hermes-ws.mjs): ``$HERMES_HOME/gateway.sock`` -> ``identify`` +
 ``session-ticket`` -> WebSocket ``/api/ws`` JSON-RPC (``session.create``, ``session.resume``,
 ``prompt.submit``). paseo-mcp is played by signing a webhook delivery with the bridge's own signature
 code and posting it to the bridge's loopback receiver.
@@ -82,7 +82,7 @@ class Gateway:
         self.reader = None
 
     async def connect(self, attempts: int = 30):
-        """Connect like hermes-ui; retried while the gateway finishes starting (it answers 403 until then)."""
+        """Connect like agentbox-ui; retried while the gateway finishes starting (it answers 403 until then)."""
         for i in range(attempts):
             try:
                 return await self._connect()
@@ -262,7 +262,7 @@ async def step_turn(text: str, session_id: str | None, keep: float) -> None:
 
 
 async def step_live_inject(session_id: str, agent_id: str, labels: dict, seq: int, wait: float) -> None:
-    """Keep the session open in a client (as hermes-ui does), post an event, wait for the injected turn."""
+    """Keep the session open in a client (as agentbox-ui does), post an event, wait for the injected turn."""
     gw = Gateway()
     await gw.connect()
     snap = await gw.call("session.resume", {"session_id": session_id, "omit_messages": True})

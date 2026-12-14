@@ -2,7 +2,7 @@
 # S5 end to end: Hermes (upstream tag, default v0.23.4) + this plugin in a throwaway Ubuntu 24.04
 # container, without an LLM or any account. Builds the release tarball, installs it the way agentbox
 # does (drop-in dir + `hermes plugins enable`), runs `hermes gateway run` and checks: session key in
-# the tool-call path, injection into a gateway-local (hermes-ui style) session, steering, restarts
+# the tool-call path, injection into a gateway-local (agentbox-ui style) session, steering, restarts
 # (webhook and long-poll), signatures. The container is removed at the end.
 #
 #   e2e/run-s5.sh                     # native arch

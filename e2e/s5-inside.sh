@@ -2,7 +2,7 @@
 # Runs inside the throwaway container as user agentbox (see run-s5.sh). No LLM, no accounts:
 # a scripted OpenAI-compatible mock answers the turns, a fake stdio MCP server plays paseo-mcp's write
 # tools, a fake paseo-mcp HTTP endpoint serves paseo_wait_for_events, and s5_driver.py talks to the
-# gateway exactly like hermes-ui (gateway.sock ticket + WebSocket JSON-RPC).
+# gateway exactly like agentbox-ui (gateway.sock ticket + WebSocket JSON-RPC).
 set -euo pipefail
 
 S5=/home/agentbox/s5
